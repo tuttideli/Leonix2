@@ -2,6 +2,14 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
 
+#[test]
+fn automatic_landing_threads_scale_with_available_processors() {
+    assert_eq!(automatic_threads(Some(2)), 1);
+    assert_eq!(automatic_threads(Some(12)), 3);
+    assert_eq!(automatic_threads(Some(24)), 6);
+    assert_eq!(automatic_threads(None), 2);
+}
+
 struct Random(u64);
 
 impl Random {
@@ -480,3 +488,4 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
