@@ -47,12 +47,31 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// A conservative landing-worker count that leaves CPU for title execution,
+/// shader translation and the D3D12 submission thread. The old launcher
+/// forced six workers even on 12-logical-processor CPUs; use one worker per
+/// four available processors, with a cap for larger hosts.
+fn automatic_threads(available: Option<usize>) -> usize {
+    available.unwrap_or(8).div_ceil(4).clamp(1, 6)
+}
+
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
+/// `auto` selects a CPU-sized pool; numeric overrides remain available for A/B.
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
-        let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        let automatic = || {
+            automatic_threads(std::thread::available_parallelism().ok().map(|n| n.get()))
+        };
+        match std::env::var("VICTORY_LAND_THREADS") {
+            Ok(value) if value.trim().eq_ignore_ascii_case("auto") => automatic(),
+            Ok(value) => value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .map_or_else(automatic, |n| n.clamp(1, 16)),
+            Err(_) => automatic(),
+        }
     })
 }
 
@@ -738,3 +757,4 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 
 #[cfg(test)]
 mod tests;
+
