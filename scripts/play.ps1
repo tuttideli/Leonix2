@@ -30,7 +30,7 @@ param(
     [switch]$Native,
     [switch]$NoFrameGeneration,
     [switch]$PrepareOnly,
-    [ValidateSet('auto', 'fsr3', 'fsr4')][string]$Upscaler = 'fsr4',
+    [ValidateSet('auto', 'fsr3', 'fsr4')][string]$Upscaler = 'auto',
     [string]$FidelityFxDir,
     [string]$SettingsFile,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -89,32 +89,47 @@ if ($performanceProfile) {
     $settings.VICTORY_CARD_SMALL_MB = '256'
     $settings.VICTORY_UNDER_WIDE = '0'
     $settings.VICTORY_LAND_ECHO = '0'
-    $settings.VICTORY_LAND_THREADS = '6'
-    if (-not $FidelityFxDir) { $FidelityFxDir = $env:VICTORY_FFX_DIR }
-    if (-not $FidelityFxDir -and $env:LOCALAPPDATA) {
-        $FidelityFxDir = Join-Path $env:LOCALAPPDATA 'victory\fidelityfx-sdk-2.4.0\FidelityFX-SDK-2.4.0\Kits\FidelityFX\signedbin'
-    }
-    $sdk = if ($FidelityFxDir) { Resolve-Path -LiteralPath $FidelityFxDir -ErrorAction SilentlyContinue }
+    # Let the Rust runtime size the landing pool to the available processors.
+    $settings.VICTORY_LAND_THREADS = 'auto'
     $frameGeneration = -not ($NoFrameGeneration -or $Fullscreen)
     $names = @('amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll')
     if ($frameGeneration) { $names += 'amd_fidelityfx_framegeneration_dx12.dll' }
-    if ($sdk) {
+    $sdkCandidates = @()
+    if ($FidelityFxDir) { $sdkCandidates += $FidelityFxDir }
+    if ($env:VICTORY_FFX_DIR) { $sdkCandidates += $env:VICTORY_FFX_DIR }
+    if ($env:LOCALAPPDATA) {
+        $sdkCandidates += (Join-Path $env:LOCALAPPDATA 'victory\fidelityfx-sdk-2.4.0\FidelityFX-SDK-2.4.0\Kits\FidelityFX\signedbin')
+    }
+    if ($env:USERPROFILE) {
+        $sdkCandidates += (Join-Path $env:USERPROFILE 'Desktop\FidelityFX-SDK-2.4.0\FidelityFX-SDK-2.4.0\Kits\FidelityFX\signedbin')
+    }
+    $sdk = $null
+    foreach ($candidate in ($sdkCandidates | Select-Object -Unique)) {
+        $resolved = Resolve-Path -LiteralPath $candidate -ErrorAction SilentlyContinue
+        if (-not $resolved) { continue }
+        $valid = $true
         foreach ($name in $names) {
-            $file = Join-Path $sdk.Path $name
+            $file = Join-Path $resolved.Path $name
             $signature = if (Test-Path -LiteralPath $file -PathType Leaf) {
                 Get-AuthenticodeSignature -LiteralPath $file
             }
             if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Advanced Micro Devices') {
-                $sdk = $null
+                $valid = $false
                 break
             }
+        }
+        if ($valid) {
+            $sdk = $resolved
+            break
         }
     }
     if ($sdk) {
         $settings.VICTORY_FFX_DIR = $sdk.Path
         $settings.VICTORY_FFX_UPSCALER = $Upscaler
         $settings.VICTORY_FRAMEGEN = if ($frameGeneration) { '1' } else { '0' }
-        if ($WarmShaders -and $Upscaler -eq 'fsr4') { $settings.VICTORY_FFX_WARM = '1' }
+        # Warm only when the SDK resolves auto/fsr4 to an FSR 4 provider;
+        # the runtime checks the provider name before doing any warm-up.
+        if ($WarmShaders -and $Upscaler -in @('auto', 'fsr4')) { $settings.VICTORY_FFX_WARM = '1' }
     } else {
         Write-Warning 'AMD-signed FidelityFX SDK 2.4 DLLs were not found. Starting with the original presentation path.'
     }
@@ -181,3 +196,4 @@ try {
 } finally {
     Pop-Location
 }
+
