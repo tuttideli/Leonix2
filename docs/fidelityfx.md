@@ -4,8 +4,11 @@
 in the borderless Full HD Series S profile when AMD-signed SDK 2.4 DX12
 DLLs are available. Set `-FidelityFxDir` to the SDK's `signedbin` folder
 or set `VICTORY_FFX_DIR` before running the launcher.
-`-Upscaler fsr4` is the default. Select `-Upscaler fsr3` for FSR 3 or
-`-Upscaler auto` to let the SDK select the provider.
+`-Upscaler auto` is the default: the SDK selects the newest provider supported
+by the signed DLLs and host GPU. The runtime logs the provider selected for the
+upscale context. Use `-Upscaler fsr3` or `-Upscaler fsr4` only for a controlled
+comparison; an explicitly requested provider that is unavailable returns an
+error instead of silently switching.
 `-NoFrameGeneration` keeps upscaling active. `-Native` restores the
 original path. `-Fullscreen` uses exclusive presentation with
 interpolation disabled. Shader warm-up is enabled by default. The speed profile
@@ -45,6 +48,13 @@ really reach (`scripts/set-quality-graphics.ps1 -FrameCap`) than by a lower
 cap: the interval between two rendered frames is the distance a generated frame
 has to guess across.
 
+With AMD FidelityFX SDK 2.4, FSR Upscaling 4.1.2 supports Radeon RX 7000 GPUs
+including the RX 7600, subject to its DirectX 12 and shader-model requirements.
+FSR Frame Generation 4.0.2 is RX 9000-only; the SDK uses analytical FSR Frame
+Generation 3.1.6 on the RX 7600. These are separate capabilities, and the log
+must be used to confirm the provider actually loaded. See the [AMD FSR SDK
+requirements](https://gpuopen.com/amd-fsr-sdk/).
+
 The local `_play-fidelityfx.ps1` profile also supports
 `-FrameGeneration:$false` for native frame-rate comparisons.
 
@@ -63,3 +73,4 @@ successful interpolation callback output. These counts describe the inputs and
 outputs of the generator. Use presentation tracing to measure the rate of
 display changes over the same interval. CPU time in Present measures API
 blocking. Use a dedicated latency capture for input-to-display latency.
+
