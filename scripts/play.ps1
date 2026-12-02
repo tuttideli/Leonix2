@@ -11,6 +11,7 @@
 # -WarmShaders  warm up to 128 previously used pipelines before running
 # -GraphicsProfile choose balanced or performance when applying session settings
 # -SettingsFile apply the selected graphics profile to the supplied settings.xml
+# -FrameCap     source-frame cap (30 for the current 60 Hz display; half refresh)
 # -FrameLog     print per-frame timing to the console/log (adds work while playing)
 # -NativeSamples log five-second batches of native present intervals for measurement
 # -More         other settings: -More @{VICTORY_PANEL='1'}
@@ -39,7 +40,7 @@ param(
     [string]$FidelityFxDir,
     [string]$SettingsFile,
     [ValidateSet('balanced', 'performance')][string]$GraphicsProfile = 'balanced',
-    [ValidateRange(24, 240)][int]$FrameCap = 60,
+    [ValidateRange(24, 240)][int]$FrameCap = 30,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -86,6 +87,10 @@ if ($performanceProfile) {
     $settings.VICTORY_OPEN_ONE_VIEW = '0'
     $settings.VICTORY_UPLOAD_AHEAD = '1'
     $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS = '1'
+    # The validated 8 GB VRAM profile omits one top mip under pressure, not two:
+    # fewer blurred/flickering world textures while keeping the budget guard.
+    $settings.VICTORY_PRESSURE_LEVELS = '1'
+    $settings.VICTORY_PRESSURE_COUNT = '1'
     $settings.VICTORY_PASS_TIMING = '0'
     $settings.VICTORY_FRAME_SAMPLES = if ($NativeSamples) { '1' } else { '0' }
     $settings.VICTORY_PIPELINE_BOOK = '0'
@@ -187,6 +192,7 @@ if ($PrepareOnly) {
         settings_file = $SettingsFile
         graphics_profile = $GraphicsProfile
         frame_cap = $FrameCap
+        vsync = if ($Fullscreen) { '1' } else { '0' }
         native_samples = [bool]$NativeSamples
         ultra_low = [bool]($performanceProfile -and $SettingsFile -and $GraphicsProfile -eq 'performance')
         borderless = $settings.VICTORY_BORDERLESS -eq '1' -and $settings.VICTORY_FULLSCREEN -ne '1'
@@ -194,10 +200,11 @@ if ($PrepareOnly) {
     return
 }
 if ($performanceProfile -and $SettingsFile) {
+    $vsyncMode = if ($Fullscreen) { '1' } else { '0' }
     if ($GraphicsProfile -eq 'balanced') {
-        & (Join-Path $PSScriptRoot 'set-quality-graphics.ps1') -SettingsFile $SettingsFile -FrameCap $FrameCap
+        & (Join-Path $PSScriptRoot 'set-quality-graphics.ps1') -SettingsFile $SettingsFile -FrameCap $FrameCap -VSync $vsyncMode
     } else {
-        & (Join-Path $PSScriptRoot 'set-low-graphics.ps1') -SettingsFile $SettingsFile -ReduceSceneDetail -FsrQuality
+        & (Join-Path $PSScriptRoot 'set-low-graphics.ps1') -SettingsFile $SettingsFile -ReduceSceneDetail -FsrQuality -FrameCap $FrameCap -VSync $vsyncMode
     }
 }
 

@@ -2,7 +2,9 @@
 param(
     [Parameter(Mandatory)][string]$SettingsFile,
     [switch]$ReduceSceneDetail,
-    [switch]$FsrQuality
+    [switch]$FsrQuality,
+    [ValidateRange(24, 240)][int]$FrameCap = 30,
+    [ValidateSet('0', '1', '2')][string]$VSync = '0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +17,8 @@ $lowSettings = @{
     'video/uiResolution/height' = '1080'
     'video/resolutionFullscreen/width' = '1920'
     'video/resolutionFullscreen/height' = '1080'
+    'graphics/desiredFPS' = "$FrameCap"
+    'video/frameRateLimit' = "$FrameCap"
     'advancedGraphics/damageModelsEnabled' = 'false'
     'advancedGraphics/lensFlaresScreenResDivExponent' = '3'
     'advancedGraphics/motionBlur' = 'false'
@@ -26,6 +30,7 @@ $lowSettings = @{
     'advancedGraphics/waterReflectionResX' = '256'
     'advancedGraphics/waterReflectionResY' = '128'
     'advancedGraphics/waterReflectionSSR' = 'false'
+    'video/vSync' = $VSync
 }
 if ($FsrQuality) { $lowSettings['graphics/fsrQuality'] = '0' }
 if ($ReduceSceneDetail) {

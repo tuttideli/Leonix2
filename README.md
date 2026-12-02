@@ -63,6 +63,11 @@ applied, `VICTORY_PRESSURE_COUNT=1`, and `VICTORY_LOG=off` so nothing was
 measured inside the frame loop. No crash, no device removal, and the picture was
 kept on sight rather than on a number.
 
+The performance launcher now sets `VICTORY_PRESSURE_COUNT=1` for the target's
+8 GB VRAM. This keeps the tested texture-residency choice in normal launches:
+when memory is tight, the runtime omits one top mip instead of two, reducing
+blurred or missing streamed textures while preserving the VRAM budget guard.
+
 What that run changed is how the title's settings get applied, rather than which
 switches are on. `scripts/set-quality-graphics.ps1` printed the settings it
 intended to raise and never wrote them (no `SetAttribute` call anywhere), so every
@@ -172,9 +177,11 @@ from November 29, 2026. It leaves GPU keep-awake off and requests FSR 4 with 2×
 frame generation when the signed AMD SDK 2.4 is available. Pass the session's
 settings XML under the configured `data_dir` with `-SettingsFile`; the default
 `-GraphicsProfile balanced` applies the validated middle preset and texture/LOD
-settings. Use `-GraphicsProfile performance` to apply Ultra Low instead. The
-quality profile's frame ceiling defaults to 60; set it with `-FrameCap` if the
-generated presentation paces better at another rate.
+settings. Use `-GraphicsProfile performance` to apply Ultra Low instead. For
+the 60 Hz display in the current settings file, the balanced profile caps source
+rendering at 30 FPS and disables VSync in borderless mode to avoid uneven holds
+below half refresh. Fullscreen keeps VSync on and disables frame generation. Set
+`-FrameCap` to half your monitor's refresh rate if it differs from 60 Hz.
 
 For a low-overhead native-FPS capture, add `-NativeSamples`. The launcher writes
 five-second batches of native present intervals and the active FSR provider to

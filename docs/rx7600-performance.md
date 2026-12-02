@@ -39,6 +39,32 @@ rate. AMD recommends a substantially higher base frame rate for best FSR 3
 Frame Generation quality and latency, so a generated-FPS number must not be
 reported as native FPS.
 
+## Eight GB VRAM texture residency
+
+The Series S performance launcher now passes `VICTORY_PRESSURE_COUNT=1`. When
+the local VRAM budget cannot hold a full texture copy, the runtime can leave out
+one largest mip instead of its default two. One omitted level keeps about a
+quarter of that texture's bytes; two keep about a sixteenth. This spends more
+VRAM to show sharper textures and reduce the blurry or missing vegetation that
+can appear during streaming. The one-level setting was used in the December 1
+33-minute stable test on the project's 8 GB RX 6600 reference card. That test
+did not measure FPS and does not prove a gain on this RX 7600.
+
+The setting only governs texture copies when local VRAM is tight. It does not
+solve Windows RAM or page-file pressure. The older RX 7600 logs showed less than
+1 GiB of commit headroom, so memory pressure remains a plausible source of the
+stutters on a 16 GB system. A current `-NativeSamples` run is needed to separate
+that from CPU and GPU limits.
+
+The session settings report a 60 Hz output. For the borderless frame-generation
+path, the launcher now defaults the source cap to 30 FPS and turns VSync off;
+fullscreen keeps VSync on and does not use frame generation. AMD notes that VSync
+can hold frames for uneven refresh intervals when the source rate falls below
+half refresh, producing micro-stutter, and recommends half-refresh capping in
+windowed presentation. This improves pacing when the GPU cannot sustain 30 FPS;
+it does not raise the native render rate. See the [AMD frame-generation
+swapchain guidance](https://gpuopen.com/manuals/fsr_sdk/techniques/frame-interpolation-swap-chain/).
+
 ## RAM is the highest-risk hardware constraint
 
 The checked-in baseline reports 24 GB available on its reference system and

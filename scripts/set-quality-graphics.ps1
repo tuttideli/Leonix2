@@ -22,11 +22,11 @@
 # value so the menu stops reading "Ultra Low", but the individual values above
 # are what the renderer uses.
 #
-# The frame cap goes up with it. A generated frame is a guess about what happened
-# between two rendered ones, and how far apart those two are is exactly how much
-# there is to guess: at thirty a second the guess covers 33 ms of movement, and at
-# sixty it covers 16 ms of it. Whatever the card can really reach is therefore the
-# clearest thing that can be done for the trails, and the cap is only a ceiling.
+# In borderless/windowed mode with frame generation, cap source rendering at half
+# the 60 Hz display rate and turn VSync off. AMD's swapchain guidance says VSync
+# can produce uneven frame holds below half refresh, while disabling it in a
+# windowed presentation is not expected to tear. Fullscreen launch keeps VSync on.
+# Override FrameCap for a different monitor refresh (normally half its refresh).
 #
 # One thing this cannot do: the title renders 1280x720 and has the upscaler fill
 # a 1920x1080 frame (measured: `ffx: upscale context ... render=[1280, 720]`, and
@@ -37,7 +37,8 @@
 # asks it to do.
 param(
     [Parameter(Mandatory)][string]$SettingsFile,
-    [ValidateRange(24, 240)][int]$FrameCap = 60,
+    [ValidateRange(24, 240)][int]$FrameCap = 30,
+    [ValidateSet('0', '1', '2')][string]$VSync = '0',
     [switch]$WhatIf
 )
 
@@ -70,6 +71,7 @@ $profile = [ordered]@{
     'advancedGraphics/waterReflectionResX' = '512'
     'advancedGraphics/waterReflectionResY' = '256'
     'video/frameRateLimit' = "$FrameCap"
+    'video/vSync' = $VSync
 }
 # Full HD stays the target, whichever way the file got here.
 foreach ($size in @(
