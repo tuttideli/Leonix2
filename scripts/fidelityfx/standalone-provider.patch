@@ -1,0 +1,16 @@
+--- a/Kits/FidelityFX/api/internal/ffx_provider.h
++++ b/Kits/FidelityFX/api/internal/ffx_provider.h
+@@ -93,6 +93,7 @@
+     return reinterpret_cast<InternalContextHeader*>(context)->provider;
+ }
+ 
++#ifndef VICTORY_STANDALONE_FRAMEGEN
+ ffxProvider* GetProvider(ffxStructType_t descType, uint64_t overrideId, void* device, std::optional<ffxProviderExternal>& extProviderSlot);
+ 
+ inline ffxProvider* GetProvider(ffxStructType_t descType, uint64_t overrideId, void* device, std::optional<ffxProviderExternal>& extProviderSlot, std::span<ffxProvider* const> providers)
+@@ -290,3 +291,5 @@
+ {
+     return GetProviderVersions(descType, device, UINT64_MAX, nullptr, nullptr, extProviderSlot);
+ }
++
++#endif

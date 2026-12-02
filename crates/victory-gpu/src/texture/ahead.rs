@@ -12,7 +12,7 @@
 //! (a copy queue's copies leave it there), from which the card's shaders read
 //! it as any texture.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::{IndexedPreparation, Staging};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use crate::object::This;
 use crate::resource::HostTexture;
 
@@ -35,6 +35,7 @@ pub(crate) const LISTED: u8 = 3;
 const MOST: u64 = 96 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
+const MAP_RETRY_DELAY: Duration = Duration::from_millis(4);
 const MAP_RETRY_LIMIT: Duration = Duration::from_millis(40);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
@@ -91,9 +92,54 @@ pub(crate) enum Taken {
     Deferred,
 }
 
-static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
+struct UploadQueue<T> {
+    ready: VecDeque<T>,
+    // Ordered by retry time. These jobs retain their byte reservations.
+    mapping: VecDeque<(Instant, u64, T)>,
+}
+
+impl<T> UploadQueue<T> {
+    const fn new() -> Self {
+        Self { ready: VecDeque::new(), mapping: VecDeque::new() }
+    }
+
+    fn park(&mut self, job: T, now: Instant, epoch: u64) {
+        self.mapping.push_back((now + MAP_RETRY_DELAY, epoch, job));
+    }
+
+    fn promote(&mut self, now: Instant, epoch: u64) {
+        while self.mapping.front().is_some_and(|&(due, before, _)| now >= due || before != epoch) {
+            if let Some((_, _, job)) = self.mapping.pop_front() {
+                self.ready.push_back(job);
+            }
+        }
+    }
+
+    fn prioritize(&mut self, matches: impl Fn(&T) -> bool) {
+        if let Some(index) = self.ready.iter().position(&matches) {
+            if let Some(job) = self.ready.remove(index) {
+                self.ready.push_front(job);
+            }
+        } else if let Some(index) = self.mapping.iter().position(|(_, _, job)| matches(job))
+            && let Some((_, _, job)) = self.mapping.remove(index)
+        {
+            self.ready.push_front(job);
+        }
+    }
+}
+
+static QUEUE: (Mutex<UploadQueue<Arc<Job>>>, Condvar) = (Mutex::new(UploadQueue::new()), Condvar::new());
+static MAPPING_PARKED: AtomicBool = AtomicBool::new(false);
+
+/// Wake idle upload workers when memory becomes readable. The timed retry
+/// also covers a notification racing with a worker going to sleep.
+pub(crate) fn mapping_changed() {
+    if MAPPING_PARKED.load(Relaxed) {
+        QUEUE.1.notify_all();
+    }
+}
 /// Those on their way, by host copy ([`HostTexture::serial`]).
-static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
+static ON_THEIR_WAY: Mutex<BTreeMap<u64, Arc<Job>>> = Mutex::new(BTreeMap::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -125,7 +171,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let copy = crate::resource::host_copy(resource)?;
     if copy.ahead.load(Relaxed) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        return way.get(&copy.serial).cloned().map(Taken::Known);
     }
     if copy.ahead.load(Relaxed) != NONE
         || copy.flags() & 0x7 != 0
@@ -160,7 +206,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let charge = staging.bytes.saturating_add(staging.read as u64);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, job)) = way.iter().find(|(serial, _)| *serial == copy.serial) {
+    if let Some(job) = way.get(&copy.serial) {
         return Some(Taken::Known(job.clone()));
     }
     if copy.ahead.load(Relaxed) != NONE || charge > limit {
@@ -180,13 +226,18 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         staging, copy, charge, observed: there, asked: std::time::Instant::now(),
         completed: AtomicU8::new(PENDING), graphics_requested: AtomicBool::new(false), then: Mutex::new(Some(Vec::new())),
     });
-    way.push((job.copy.serial, job.clone()));
+    way.insert(job.copy.serial, job.clone());
     Some(Taken::New(job))
 }
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if job.graphics_requested.load(Relaxed) {
+        queue.ready.push_front(job.clone());
+    } else {
+        queue.ready.push_back(job.clone());
+    }
     QUEUE.1.notify_one();
 }
 
@@ -197,18 +248,15 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
-    {
-        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(position) = queue.iter().position(|job| job.copy.serial == copy.serial)
-            && let Some(job) = queue.remove(position)
-        {
-            queue.push_front(job);
-            QUEUE.1.notify_one();
-        }
-    }
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    while let Some((_, job)) = way.iter().find(|(serial, _)| *serial == copy.serial) {
+    if let Some(job) = way.get(&copy.serial) {
         job.graphics_requested.store(true, Relaxed);
+        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        queue.prioritize(|job| job.copy.serial == copy.serial);
+        MAPPING_PARKED.store(!queue.mapping.is_empty(), Relaxed);
+        QUEUE.1.notify_one();
+    }
+    while way.contains_key(&copy.serial) {
         way = LANDED.wait(way).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -273,18 +321,30 @@ impl Worker {
             let capacity = crate::memory_budget::copy_batch_bytes(BATCH.0);
             {
                 let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-                while queue.is_empty() {
-                    queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let now = Instant::now();
+                    queue.promote(now, crate::watch::mapping_epoch());
+                    MAPPING_PARKED.store(!queue.mapping.is_empty(), Relaxed);
+                    if !queue.ready.is_empty() {
+                        break;
+                    }
+                    queue = match queue.mapping.front().map(|&(due, _, _)| due.saturating_duration_since(now)) {
+                        Some(wait) => QUEUE.1.wait_timeout(queue, wait).unwrap_or_else(|e| e.into_inner()).0,
+                        None => QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner()),
+                    };
                 }
                 let mut bytes = 0;
                 while jobs.len() < BATCH.1 {
-                    let Some(next) = queue.front() else { break };
+                    let Some(next) = queue.ready.front() else { break };
                     let next_bytes = bytes + next.staging.bytes;
                     if !jobs.is_empty() && next_bytes > capacity {
                         break;
                     }
                     bytes = next_bytes;
-                    jobs.push(queue.pop_front().unwrap());
+                    jobs.push(queue.ready.pop_front().unwrap());
+                }
+                if !queue.ready.is_empty() {
+                    QUEUE.1.notify_one();
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -301,16 +361,19 @@ impl Worker {
                     {
                         waiting.push(job);
                     }
+                    IndexedPreparation::MappingBusy => {
+                        #[cfg(feature = "diagnostics")]
+                        WORK[4].fetch_add(1, Relaxed);
+                        failed.push(job);
+                    }
                     _ => failed.push(job),
                 }
             }
             #[cfg(feature = "diagnostics")]
             WORK[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             finish(failed, false);
-            // Do not hold the staging or queue locks while a mapping changes.
-            // A ready copy batch goes first if there is any.
+            park_until_mapping(waiting, epoch);
             if ready.is_empty() {
-                retry_after_mapping(waiting, epoch);
                 continue;
             }
             value += 1;
@@ -326,7 +389,6 @@ impl Worker {
                 tracing::warn!(%error, "uploads ahead did not run");
             }
             finish(ready, copied.is_ok());
-            retry_after_mapping(waiting, epoch);
         }
     }
 
@@ -375,30 +437,22 @@ impl Job {
     }
 }
 
-fn retry_after_mapping(mut waiting: Vec<Arc<Job>>, epoch: u64) {
+fn park_until_mapping(waiting: Vec<Arc<Job>>, epoch: u64) {
     if waiting.is_empty() {
         return;
     }
     #[cfg(feature = "diagnostics")]
     WORK[3].fetch_add(waiting.len() as u64, Relaxed);
-    loop {
-        let expired = waiting.extract_if(.., |job| {
-            job.graphics_requested.load(Relaxed) || job.asked.elapsed() >= MAP_RETRY_LIMIT
-        }).collect::<Vec<_>>();
-        #[cfg(feature = "diagnostics")]
-        WORK[4].fetch_add(expired.len() as u64, Relaxed);
-        finish(expired, false);
-        if waiting.is_empty() {
-            return;
-        }
-        if crate::watch::wait_for_mapping(epoch, Duration::from_millis(4))
-            || crate::watch::title_memory_reading_now().is_some()
-        {
-            break;
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    for job in waiting {
+        if job.graphics_requested.load(Relaxed) {
+            queue.ready.push_front(job);
+        } else {
+            queue.park(job, now, epoch);
         }
     }
-    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-    queue.extend(waiting);
+    MAPPING_PARKED.store(!queue.mapping.is_empty(), Relaxed);
     QUEUE.1.notify_one();
 }
 
@@ -424,7 +478,9 @@ fn finish(jobs: Vec<Arc<Job>>, success: bool) {
     }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        for job in &jobs {
+            way.remove(&job.copy.serial);
+        }
         LANDED.notify_all();
     }
     for job in &jobs {
@@ -480,7 +536,7 @@ pub(crate) struct Usage {
 pub(crate) fn usage(budget: crate::memory_budget::Budget) -> Usage {
     let (pending, oldest_us) = {
         let jobs = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        let oldest = jobs.iter().map(|(_, job)| job.asked).min();
+        let oldest = jobs.values().map(|job| job.asked).min();
         (jobs.len(), oldest.map_or(0, |asked| asked.elapsed().as_micros() as u64))
     };
     Usage {
@@ -513,6 +569,37 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_mapping_does_not_hold_ready_uploads() {
+        let now = Instant::now();
+        let mut queue = UploadQueue::new();
+        queue.park(1, now, 10);
+        queue.park(2, now, 10);
+        queue.ready.extend([3, 4]);
+        queue.promote(now, 10);
+        assert_eq!(queue.ready.pop_front(), Some(3));
+        assert_eq!(queue.ready.pop_front(), Some(4));
+        assert!(queue.ready.is_empty());
+        queue.promote(now, 11);
+        assert_eq!(queue.ready, [1, 2]);
+        assert!(queue.mapping.is_empty());
+    }
+
+    #[test]
+    fn a_graphics_read_can_promote_a_parked_upload() {
+        let now = Instant::now();
+        let mut queue = UploadQueue::new();
+        queue.park(1, now, 10);
+        queue.park(2, now, 10);
+        queue.ready.extend([3, 4, 5]);
+        queue.prioritize(|&job| job == 4);
+        queue.prioritize(|&job| job == 2);
+        assert_eq!(queue.ready, [2, 4, 3, 5]);
+        queue.promote(now + MAP_RETRY_DELAY, 10);
+        assert_eq!(queue.ready, [2, 4, 3, 5, 1]);
+        assert!(queue.mapping.is_empty());
+    }
 
     #[test]
     fn each_admission_charges_the_whole_job() {

@@ -145,10 +145,10 @@ Match project(float2 uv, float2 seed) {
     // once, to name where the older picture holds this pixel's content.
     float2 b = uv - travel * motion_of(seed);
     b = uv - travel * motion_of(b);
-    m.older = b + velocity(b);
-    m.newer = b;
     m.travel = motion_of(b);
-    m.error = maximum(abs(b + travel * motion_of(b) - uv) * output_size);
+    m.older = b + m.travel - jitter_delta;
+    m.newer = b;
+    m.error = maximum(abs(b + travel * m.travel - uv) * output_size);
     float2 displacement = m.older - b;
     m.visible = in_screen(b) && all(abs(displacement) < 1) && m.error <= 0.75;
     if (m.visible) {
@@ -245,10 +245,12 @@ Blend judged(Match m) {
 Blend borrowed(Match m) {
     Blend b = (Blend)0;
     if (!m.visible || !m.same_surface) { return b; }
-    b.newer = current.SampleLevel(linear_sampler, m.newer, 0).rgb;
-    b.older = previous.SampleLevel(linear_sampler, m.older, 0).rgb;
     float3 whole_older = previous.SampleLevel(point_sampler, m.older, 0).rgb;
     float3 whole_newer = current.SampleLevel(point_sampler, m.newer, 0).rgb;
+    float agreement = match_weight(whole_older, whole_newer);
+    if (agreement == 0) { return b; }
+    b.newer = current.SampleLevel(linear_sampler, m.newer, 0).rgb;
+    b.older = previous.SampleLevel(linear_sampler, m.older, 0).rgb;
     // Reaching across a boundary on one side alone drags an edge the other
     // picture does not have: the mixture is a replaced surface leaking into the
     // pixel beside it, and a little of it passes for dither. An edge that moves
@@ -256,7 +258,7 @@ Blend borrowed(Match m) {
     // covered fraction of a texel is, and that is the two pictures agreeing.
     float reaching = abs(straddle(b.older, whole_older) - straddle(b.newer, whole_newer));
     b.weight = 0.85 * surface_weight(m.older_depth, m.newer_depth) * min(
-        min(match_weight(b.older, b.newer), match_weight(whole_older, whole_newer)),
+        min(match_weight(b.older, b.newer), agreement),
         1.0 - smoothstep(0.004, 0.02, reaching));
     b.older = held(m.travel, b.older, b.newer);
     return b;
@@ -335,11 +337,29 @@ float3 interpolate(float2 uv) {
             }
             if (blend.weight < 0.5) {
                 float2 step = (flow_radius * 0.5) / output_size;
+                Blend best_guess = (Blend)0;
+                float4 guesses[8];
                 [unroll]
                 for (int i = 0; i < 8; ++i) {
                     float2 sought = flow_taps[i] * step;
-                    Blend found = borrowed(settle(uv, sought, sought));
-                    if (found.weight > blend.weight) { blend = found; }
+                    Blend guess = borrowed(settle(uv, sought, sought));
+                    guesses[i] = float4(guess.newer, guess.weight);
+                    if (guess.weight > best_guess.weight) { best_guess = guess; }
+                }
+                // Repeated patterns can match in different places. If two
+                // plausible answers would show different colours, let the
+                // engine's vectors or current sample decide the pixel.
+                float rival = 0;
+                [unroll]
+                for (int j = 0; j < 8; ++j) {
+                    float difference = maximum_rgb(abs(best_guess.newer - guesses[j].rgb));
+                    rival = max(rival, guesses[j].a * smoothstep(0.035, 0.085, difference));
+                }
+                float uniqueness = smoothstep(0.0, 0.14, best_guess.weight - rival);
+                float confidence = best_guess.weight * uniqueness;
+                if (confidence > blend.weight) {
+                    blend = best_guess;
+                    blend.weight = confidence;
                 }
             }
         }
@@ -351,17 +371,18 @@ float3 interpolate(float2 uv) {
         // that is covered but disagrees in colour is a surface that changed, so
         // the older picture would be a ghost carried over it.
         if (!best.visible && in_screen(previous_position) && all(abs(prediction) < 1)) {
-            float2 newer_position = previous_position - predict(previous_position);
-            if (history_velocity_valid != 0 && in_screen(newer_position)) {
+            // A nearby foreground may already cover this position in the
+            // newer image. The older background is usable if depth proves
+            // the occlusion and the foreground's vector is within the image.
+            float2 newer_position = history_velocity_valid != 0
+                ? previous_position - predict(previous_position) : uv;
+            if (in_screen(newer_position) && all(abs(velocity(newer_position)) < 1)) {
                 float a = older_depth(previous_position);
                 float b = newer_depth(newer_position);
                 float signs = inverted_depth != 0 ? 1 : -1;
                 if ((b - a) * signs > max(0.00002, 0.045 * max(abs(a), abs(b)))) {
                     return previous.SampleLevel(linear_sampler, previous_position, 0).rgb;
                 }
-            }
-            if (fraction < 0.5) {
-                return previous.SampleLevel(linear_sampler, previous_position, 0).rgb;
             }
         }
         float2 here = best.visible ? best.newer : uv;

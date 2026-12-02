@@ -13,25 +13,12 @@ error instead of silently switching.
 original path. `-Fullscreen` uses exclusive presentation with
 interpolation disabled. Shader warm-up is enabled by default. The speed profile
 is chosen by `-Native`/`-Safe` and not by `-ConsoleProfile`: a Series X run gets
-the same levers, the same AMD swap chain with 2× generation and the same
-keep-awake setting, and differs only in the memory figure and the device type the
-title is told about the machine it is on.
-The separate presenter is available for experiments by passing
-`-More @{VICTORY_FRAMEGEN_MULTIPLIER='3'}`, or `'4'` for three interpolated
-images per rendered one. It replaces FidelityFX's generator, so it is judged on
-its own: it hunts the old frame around where the motion vector points for the
-sample that really matches (`VICTORY_FG_HUNT`, 0.5 of the motion by default, 0
-to turn the search off), searches along the vector rather than across the screen
-because that is the direction a trail runs in, and only as far as a dozen panel
-pixels because a long vector searched a long way finds a colour that matches by
-luck. What it finds is taken by how much better it is than where the vector
-pointed and by how clearly it beats the runner-up, so a pixel whose two best
-samples tie shows a little of both instead of one of them and then the other one
-next frame. It reads the vector at the place it ended up sampling: where the old
-frame's own motion disagrees, or where the depth says the surface here changed,
-or where the two frames simply do not hold the same colour, the newer frame is
-shown whole rather than averaged with the older one, because averaging a moving
-thing is drawing it twice and the vectors describe the frame they came from.
+the same levers and frame generator. The console profile changes the reported
+memory and device type.
+
+With the standalone DLL installed, the default paced 4x path uses AMD's
+analytical generator. Set `-More @{VICTORY_FRAMEGEN_MULTIPLIER='2'}` for the
+signed AMD swapchain or `'3'` for the original experimental interpolator.
 Every image gets a whole refresh of the panel, and the refreshes an interval has
 are spread over its images rather than used one after the other at its start,
 which is what left the rendered frame holding the panel while the next one was
@@ -74,3 +61,38 @@ outputs of the generator. Use presentation tracing to measure the rate of
 display changes over the same interval. CPU time in Present measures API
 blocking. Use a dedicated latency capture for input-to-display latency.
 
+The paced 4x profile uses a separate build of the AMD FidelityFX SDK 2.4.0
+analytical Frame Generation 3.1.6 provider. It computes optical flow once per
+rendered pair, reconstructs the three phases from that pair, and composites
+the HUD in the presenter. The bundled AMD 2x path remains available with
+`VICTORY_FRAMEGEN_MULTIPLIER=2`.
+
+To build the 4x provider, extract the public FidelityFX SDK v2.4.0 and run:
+
+```powershell
+.\scripts\fidelityfx\build-batch.ps1 -SdkRoot 'D:\SDKs\FidelityFX-SDK-2.4.0'
+```
+
+The build uses Python 3, Git, CMake, and Visual Studio 2022 with the C++ tools.
+Pass `-Dxc` or `-CMake` to select an explicit executable.
+It tests the three D3D12 output surfaces before installing a separate DLL in
+`%LOCALAPPDATA%\victory`. The patches retain AMD's original MIT notices in the
+SDK source. The default falls back to the signed AMD 2x provider when the
+batch DLL cannot load.
+
+
+## Experimental AMD analytical 4x
+
+The 4x path is a separate experimental provider. It builds three analytical interpolation phases (25%, 50%, 75%) from the FidelityFX SDK 2.4.0 FSR 3 frame-interpolation source. It does not change the upscaler: on an RX 7600 the SDK may still select its supported FSR 4 upscaler while frame generation uses the SDK's 3.x provider.
+
+Build the provider from the public SDK source with the Windows SDK (DXC), Python 3, CMake, and Visual Studio 2022 C++ Build Tools:
+
+```powershell
+$sdk = 'C:\Users\Admin\Desktop\FidelityFX-SDK-2.4.0\FidelityFX-SDK-2.4.0'
+.\scripts\fidelityfx\build-batch.ps1 -SdkRoot $sdk
+cargo build --locked --profile diag --features diagnostics -p victory --target-dir target/fg-visual
+```
+
+The provider is installed as `%LOCALAPPDATA%\victory\victory_fidelityfx_batch_dx12.dll`. The performance launcher requests multiplier 4 and prefers the `target\fg-visual\diag\victory.exe` build. If the provider is missing or cannot initialize, the runtime can use the normal signed AMD FidelityFX swap-chain path instead. Use `-PrepareOnly` to confirm which binary and provider file will be used before launching.
+
+The 4x provider is experimental and was measured on one RX 6600 system. Validate visual artifacts, frame pacing, native FPS, memory use, and stability on each target GPU before treating it as the normal profile.
