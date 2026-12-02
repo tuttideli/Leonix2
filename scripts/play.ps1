@@ -9,8 +9,10 @@
 # -NoFrameGeneration   keep FidelityFX upscaling and disable interpolation
 # -FidelityFxDir       AMD SDK 2.4 signedbin folder if installed elsewhere
 # -WarmShaders  warm up to 128 previously used pipelines before running
-# -SettingsFile apply Ultra Low and FSR Quality to the supplied session settings.xml
+# -GraphicsProfile choose balanced or performance when applying session settings
+# -SettingsFile apply the selected graphics profile to the supplied settings.xml
 # -FrameLog     print per-frame timing to the console/log (adds work while playing)
+# -NativeSamples log five-second batches of native present intervals for measurement
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 #
@@ -32,9 +34,12 @@ param(
     [switch]$NoFrameGeneration,
     [switch]$PrepareOnly,
     [switch]$FrameLog,
+    [switch]$NativeSamples,
     [ValidateSet('auto', 'fsr3', 'fsr4')][string]$Upscaler = 'auto',
     [string]$FidelityFxDir,
     [string]$SettingsFile,
+    [ValidateSet('balanced', 'performance')][string]$GraphicsProfile = 'balanced',
+    [ValidateRange(24, 240)][int]$FrameCap = 60,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -82,10 +87,12 @@ if ($performanceProfile) {
     $settings.VICTORY_UPLOAD_AHEAD = '1'
     $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS = '1'
     $settings.VICTORY_PASS_TIMING = '0'
-    $settings.VICTORY_FRAME_SAMPLES = '0'
+    $settings.VICTORY_FRAME_SAMPLES = if ($NativeSamples) { '1' } else { '0' }
     $settings.VICTORY_PIPELINE_BOOK = '0'
     $settings.VICTORY_MEMORY_MAP = '0'
     $settings.VICTORY_LOG = if ($FrameLog) {
+        'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info,victory_gpu::ffx=info'
+    } elseif ($NativeSamples) {
         'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info,victory_gpu::ffx=info'
     } else {
         'off'
@@ -178,13 +185,20 @@ if ($PrepareOnly) {
         upload_ahead = $settings.VICTORY_UPLOAD_AHEAD -eq '1'
         partial_texture_uploads = $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS -eq '1'
         settings_file = $SettingsFile
-        ultra_low = [bool]($performanceProfile -and $SettingsFile)
+        graphics_profile = $GraphicsProfile
+        frame_cap = $FrameCap
+        native_samples = [bool]$NativeSamples
+        ultra_low = [bool]($performanceProfile -and $SettingsFile -and $GraphicsProfile -eq 'performance')
         borderless = $settings.VICTORY_BORDERLESS -eq '1' -and $settings.VICTORY_FULLSCREEN -ne '1'
     } | ConvertTo-Json
     return
 }
 if ($performanceProfile -and $SettingsFile) {
-    & (Join-Path $PSScriptRoot 'set-low-graphics.ps1') -SettingsFile $SettingsFile -ReduceSceneDetail -FsrQuality
+    if ($GraphicsProfile -eq 'balanced') {
+        & (Join-Path $PSScriptRoot 'set-quality-graphics.ps1') -SettingsFile $SettingsFile -FrameCap $FrameCap
+    } else {
+        & (Join-Path $PSScriptRoot 'set-low-graphics.ps1') -SettingsFile $SettingsFile -ReduceSceneDetail -FsrQuality
+    }
 }
 
 # (Other settings left over in this window go; where your files are stays.)

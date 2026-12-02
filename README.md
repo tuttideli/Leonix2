@@ -161,7 +161,7 @@ copy victory.example.toml victory.toml
 # Edit victory.toml and set game_dir, cache_dir, and data_dir for your machine.
 
 cargo build --locked --profile diag -p victory --features diagnostics --target-dir target/fg-paced
-.\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -SettingsFile '<path-to-session-settings.xml>'
+.\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -SettingsFile '<path-to-session-settings.xml>' -GraphicsProfile balanced
 ```
 
 The Series S performance profile defaults to Full HD borderless,
@@ -170,10 +170,26 @@ shader warm-up, Stage 3 submission, **in-place title buffers
 and partial texture uploads. This is the tested pacing and streaming baseline
 from November 29, 2026. It leaves GPU keep-awake off and requests FSR 4 with 2×
 frame generation when the signed AMD SDK 2.4 is available. Pass the session's
-settings XML under the configured
-`data_dir` with `-SettingsFile` to apply Ultra Low graphics and FSR Quality. For
-the stable base instead, leave `-SettingsFile` out and raise the session file
-once beforehand:
+settings XML under the configured `data_dir` with `-SettingsFile`; the default
+`-GraphicsProfile balanced` applies the validated middle preset and texture/LOD
+settings. Use `-GraphicsProfile performance` to apply Ultra Low instead. The
+quality profile's frame ceiling defaults to 60; set it with `-FrameCap` if the
+generated presentation paces better at another rate.
+
+For a low-overhead native-FPS capture, add `-NativeSamples`. The launcher writes
+five-second batches of native present intervals and the active FSR provider to
+the latest log in `$env:LOCALAPPDATA\victory\logs`. This keeps frame generation
+enabled while measuring the real render rate separately from generated frames.
+After a 30–45 second route, share the matching lines from the latest log:
+
+```powershell
+$log = Get-ChildItem "$env:LOCALAPPDATA\victory\logs" -Filter '*.log' |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Select-String -Path $log.FullName -Pattern 'native present samples|real_fps=|generated_fps=|upscale context'
+```
+
+For the original Ultra Low profile, pass `-GraphicsProfile performance`.
+To update a session file without starting the title, run:
 
 ```powershell
 .\scripts\set-quality-graphics.ps1 -SettingsFile '<path-to-session-settings.xml>'
@@ -183,6 +199,8 @@ Pass
 `-FidelityFxDir <path-to-signedbin>` to select your SDK installation.
 `-Native` selects the original path, `-NoFrameGeneration` keeps
 FidelityFX upscaling active, and `-Windowed` opens a window up to 1600×900.
+`-FrameLog` emits more detailed timing logs and has more overhead than
+`-NativeSamples`.
 `-ConsoleProfile series-x` changes only what the title is told about the machine;
 the levers and the upscaler stay the same. See
 [the FidelityFX setup](docs/fidelityfx.md).
