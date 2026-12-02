@@ -73,7 +73,6 @@ if ($performanceProfile) {
     $settings.VICTORY_CARD_AWAKE = '0'
     $settings.VICTORY_FRAMEGEN_MULTIPLIER = '4'
     $settings.VICTORY_SMALL_BUFFER_POOL = '0'
-    $settings.VICTORY_PRESSURE_COUNT = '1'
     $settings.VICTORY_LATE_WAIT = '3'
     $settings.VICTORY_ASYNC_PRESENT_COPY = '1'
     $settings.VICTORY_INPLACE = '2'
