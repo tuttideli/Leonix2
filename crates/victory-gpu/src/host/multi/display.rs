@@ -223,12 +223,14 @@ impl Worker {
         }
     }
 
-    fn wait_until(&self, deadline: Instant) -> bool {
+    fn wait_until(&self, deadline: Instant, generated: bool) -> bool {
         let mailbox = self.shared.mailbox.lock().unwrap_or_else(|error| error.into_inner());
+        let still_useful = |m: &Mailbox| !m.stopped && (!generated || m.pending.is_none());
         let wait = deadline.saturating_duration_since(Instant::now());
-        let (mailbox, _) = self.shared.changed.wait_timeout_while(mailbox, wait, |m| !m.stopped && Instant::now() < deadline)
-            .unwrap_or_else(|error| error.into_inner());
-        !mailbox.stopped
+        let (mailbox, _) = self.shared.changed.wait_timeout_while(mailbox, wait, |m| {
+            still_useful(m) && Instant::now() < deadline
+        }).unwrap_or_else(|error| error.into_inner());
+        still_useful(&mailbox)
     }
 
     fn show(&mut self, packet: &Packet) -> windows::core::Result<()> {
@@ -245,13 +247,23 @@ impl Worker {
         let retrace = packet.retrace;
         let first = self.previous_real.map_or(now, |at| now.max(at + retrace));
         let deadlines = deadlines(first, retrace, &packet.offsets, count);
+        let mut superseded = false;
         for (i, &due) in deadlines.iter().take(count + 1).enumerate() {
-            if !self.wait_until(due) {
-                return Ok(());
+            let real = i == count;
+            // A newer packet can arrive during a wait. Skip the remaining
+            // predictions and show this packet's real image without that wait.
+            if real {
+                let due = if superseded { Instant::now() } else { due };
+                if !self.wait_until(due, false) {
+                    return Ok(());
+                }
+            } else if superseded || !self.wait_until(due, true) {
+                superseded = true;
+                self.skipped += 1;
+                continue;
             }
             let late = due.elapsed();
             self.worst_late_us = self.worst_late_us.max(late.as_micros() as u64);
-            let real = i == count;
             // An image that is late by half of what it was given would only
             // crowd the one after it, so the interval is let pass instead. The
             // rendered frame has nothing after it in this packet.
@@ -302,6 +314,9 @@ impl Worker {
             self.signal += 1;
             self.queue.Signal(&self.output, self.signal)?;
             self.output.SetEventOnCompletion(self.signal, HANDLE::default())?;
+            if result != DXGI_ERROR_WAS_STILL_DRAWING {
+                result.ok()?;
+            }
             Ok(accepted)
         }
     }

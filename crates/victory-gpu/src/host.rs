@@ -2531,7 +2531,9 @@ fn spare_most() -> u64 {
         return mb << 20;
     }
     let short = crate::toggled!("VICTORY_SPARE_PRESSURE")
-        && (crate::memory_budget::host_short() || crate::memory_budget::keeping_is_risky());
+        && (crate::memory_budget::host_short()
+            || crate::memory_budget::keeping_is_risky()
+            || crate::memory_budget::spilling());
     if keep_freed() && !short { SPARE_KEPT } else { SPARE_MOST }
 }
 
@@ -10300,7 +10302,8 @@ impl Meter {
                 let mib = |bytes: u64| bytes as f64 / 1_048_576.0 / frames;
                 let per = |n: u64| n as f64 / frames;
                 tracing::info!(
-                    "texture refreshes of write-watched memory per frame (VICTORY_TEXTURE_DIRTY_SPANS=1): {:.1} asking which levels, \
+                    "texture refreshes of write-watched memory per frame (VICTORY_TEXTURE_DIRTY_SPANS=0 has every one of them \
+                     read the texture whole): {:.1} asking which levels, \
                      {:.1} read only those ({:.1} MB read, {:.1} MB not read); of the ones that read whole, {:.1} the staging buffer \
                      was never read whole or is due to be, {:.1} the texture has no levels to read apart, {:.1} the writes covered \
                      most of it",

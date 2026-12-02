@@ -583,7 +583,9 @@ fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> 
 }
 
 /// Whether a refresh of a write-watched texture reads only the levels the
-/// title wrote to (`VICTORY_TEXTURE_DIRTY_SPANS=1`; off, A/B-flippable).
+/// title wrote to (`VICTORY_TEXTURE_DIRTY_SPANS=0` to turn it off: on, since
+/// reading a texture whole costs more of this box than the levels it can miss
+/// do; still A/B-flippable).
 ///
 /// The write-watch answers in 64 KiB pages, and the pages are what the
 /// refresh throws away: the answer "written" leads to a read of the whole
@@ -605,7 +607,7 @@ fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> 
 /// guarded texture is taken every eighth check to catch what its guard
 /// misses.
 fn dirty_spans() -> bool {
-    crate::asked!("VICTORY_TEXTURE_DIRTY_SPANS")
+    crate::toggled!("VICTORY_TEXTURE_DIRTY_SPANS")
 }
 
 /// Refreshes of a texture between the ones that read it whole
@@ -633,6 +635,69 @@ pub(crate) const SPAN_NO_MAP: usize = 4;
 /// the answer was taken from, so there is no "no page list" case to count.
 pub(crate) const SPAN_NOT_FULL: usize = 6;
 pub(crate) const SPAN_TOO_MUCH: usize = 7;
+
+/// Whether a texture whose levels the card had no room for (levels on demand)
+/// is told apart level by level: the staging buffer answers for a level that is
+/// not the title's with a version of its own ([`not_held_version`]), so a
+/// texture that is streaming in is uploaded for the level that arrived and not
+/// for all of it (`VICTORY_TEXTURE_HELD_LEVELS=0`: every such texture is
+/// uploaded whole at every list that samples it, as before). Nothing is said of
+/// which levels the title holds by this — that is [`Staging::held_levels`],
+/// which judges them from the views and the neighbours.
+///
+/// It is on because of what the plays measured: a card with 6.0 to 7.0 GiB of
+/// its memory in the PC's is a card making copies with levels on demand
+/// (dark-g2-hd-probe-20261201-125705, 101 samples of `nonlocal_usage_bytes`),
+/// and those are the textures whose every byte then crossed the PCIe again and
+/// again — 74.242 of them evicted and 11.688 remade while the frames waited.
+fn held_level_maps() -> bool {
+    crate::toggled!("VICTORY_TEXTURE_HELD_LEVELS")
+}
+
+/// A level the title does not hold has this version: the staging buffer holds
+/// zeros written here for it, so nothing about it can change until the level
+/// is the title's after all — and a change of that judgement forgets the whole
+/// level map by itself ([`Staging::judgement`], [`Staging::forget`]).
+///
+/// Why give it a version at all: without one, a level the title has not
+/// streamed reads as changed at every refresh, and a texture with a level like
+/// that was uploaded whole again at every list that sampled it. Levels on
+/// demand are the ones the card had no room for, which is to say the ones a
+/// Series S profile's play is full of: the trip is the bus this port cannot
+/// afford, and `copystat`'s `TexSkipped` is what an unchanged texture would
+/// have been spared.
+fn not_held_version() -> blake3::Hash {
+    static VERSION: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| blake3::hash(b"victory: a level the title does not hold"))
+}
+
+/// Whether the title holds `mip` of the texture (`held`: a bit a level, as
+/// [`Staging::detiled`]). A level past the 32 the mask counts is the title's:
+/// the mask says nothing about it, so it is read as it always was.
+fn level_held(mip: u32, held: u32) -> bool {
+    mip >= 32 || held & (1 << mip) != 0
+}
+
+/// What the staging buffer holds for one level after a detiling, as a version:
+/// [`not_held_version`] for a level that is not the title's, the hash of the
+/// title's bytes for one that is, and `None` when those bytes are not known —
+/// no span of the level map, or a read that did not reach the level. `None` is
+/// the answer that uploads the texture whole, which is what a level the
+/// staging buffer cannot vouch for asks for.
+fn level_version(span: Option<&std::ops::Range<usize>>, tiled: &[u8], mip: u32, held: u32) -> Option<blake3::Hash> {
+    if !level_held(mip, held) {
+        return Some(not_held_version());
+    }
+    Some(blake3::hash(tiled.get(span?.clone())?))
+}
+
+/// Whether a level has to cross the bus again: `fresh` is what a detiling says
+/// the staging buffer holds of it now, `staged` what the last upload left in
+/// the card. A level nothing was learned about (`None`) is a level to send, and
+/// one that says what it said then is a level to leave home.
+fn needs_upload(fresh: Option<blake3::Hash>, staged: Option<blake3::Hash>) -> bool {
+    !fresh.is_some_and(|hash| Some(hash) == staged)
+}
 
 /// Whether a guarded texture whose askings have found no write stands off
 /// from asking the write watch for a few frames (`VICTORY_TEXTURE_QUIET=1`;
@@ -1501,6 +1566,11 @@ impl Staging {
         let _texture = crate::timeline::span("a texture's refresh");
         let snapshot = if incremental::track_refresh(self) {
             let Some(snapshot) = crate::watch::stream_snapshot(self.memory as usize, self.read) else {
+                // The title has the texture's memory being written into: what
+                // a read now hashes is half of one picture and half of the
+                // next. Left for the next list that samples it, which asks
+                // about the same pages again (they are still marked).
+                incremental::SKIPPED.fetch_add(1, Relaxed);
                 return;
             };
             Some(snapshot)
@@ -1552,7 +1622,15 @@ impl Staging {
             // buffer has no level map of can never be read level by level,
             // and how often that is so decides whether the lever below is
             // worth anything to this game's memory.
-            let mapped = !self.source_spans.is_empty() && self.source_spans.iter().all(Option::is_some);
+            //
+            // Levels on demand are not read apart. Some of their levels are
+            // not the title's memory at all, and asking for those bytes is
+            // asking the runtime to make them be there — which is the pages
+            // this run has too many of. Their level map says what changed, not
+            // what to read.
+            let mapped = !self.on_demand
+                && !self.source_spans.is_empty()
+                && self.source_spans.iter().all(Option::is_some);
             if !mapped {
                 use std::sync::atomic::Ordering::Relaxed;
                 SPANS[SPAN_NO_MAP].fetch_add(1, Relaxed);
@@ -1911,9 +1989,15 @@ impl Staging {
     /// anew for: the others keep the staging bytes they hold, which the host
     /// copy holds as well ([`Staging::dirty_runs`]).
     fn detile(&self, tiled: &[u8], last: &mut Last, only: Option<&[bool]>) -> bool {
-        let incremental = !self.source_spans.is_empty();
+        // A level map to hash by, or levels that are ours and not the title's
+        // to answer for: either way the staging buffer can say what it holds
+        // level by level, which is what tells a texture that is streaming in
+        // from one that has gone quiet. Without either, nothing is known
+        // level by level and every refresh is a change, as it was before
+        // ([`held_level_maps`]).
+        let incremental = !self.source_spans.is_empty() || (self.on_demand && held_level_maps());
         if incremental && last.staged_versions.is_empty() {
-            last.staged_versions.resize(self.source_spans.len(), None);
+            last.staged_versions.resize(self.footprints.len(), None);
         }
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1947,19 +2031,27 @@ impl Staging {
                 // they were. The host copy holds them as they are.
                 continue;
             }
-            let version = self.source_spans.get(i).and_then(Option::as_ref).and_then(|span| {
-                if let Some((old, hash)) = previous && old == span {
-                    return Some(hash);
+            let (mip, slice) = self.part(i);
+            let span = self.source_spans.get(i).and_then(Option::as_ref);
+            // Only a level that is the title's and has a span of its own is
+            // worth the packed tail's shared hash.
+            let hashed = level_held(mip, held).then_some(span).flatten();
+            let version = match previous.filter(|(old, _)| Some(*old) == hashed) {
+                Some((_, hash)) => Some(hash),
+                None => {
+                    let version = level_version(span, tiled, mip, held);
+                    if let (Some(span), Some(hash)) = (hashed, version) {
+                        previous = Some((span, hash));
+                    }
+                    version
                 }
-                let hash = blake3::hash(tiled.get(span.clone())?);
-                previous = Some((span, hash));
-                Some(hash)
-            });
-            if version.is_some_and(|hash| last.staged_versions[i] == Some(hash)) {
+            };
+            if !needs_upload(version, last.staged_versions.get(i).copied().flatten()) {
+                // The level says the same it said at the last upload: the host
+                // copy holds it, and nothing of it is to go over the bus.
                 continue;
             }
             changed = true;
-            let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             // The last row of the last subresource is not padded to its pitch
@@ -1971,7 +2063,7 @@ impl Staging {
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
-            if mip < 32 && held & (1 << mip) == 0 {
+            if !level_held(mip, held) {
                 // Not the title's: zeros, not what lies in that memory.
                 linear.fill(0);
                 continue;
@@ -2432,7 +2524,12 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
-    let source_spans = if !on_demand && read >= 256 << 10 && footprints.len() > 1 {
+    // The level map is made for levels on demand as well: not to cut what is
+    // read of them, which is the title's memory and not all there, but to say
+    // which level changed. Without it a texture whose large levels the card
+    // never got room for was uploaded whole at every list that sampled it
+    // ([`held_level_maps`]).
+    let source_spans = if (held_level_maps() || !on_demand) && read >= 256 << 10 && footprints.len() > 1 {
         let levels = mips - first;
         (0..footprints.len() as u32)
             .map(|index| layout.subresource_span(first + index % levels, index / levels))
@@ -2472,6 +2569,123 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod streamed_levels {
+    use super::{level_held, level_version, needs_upload, not_held_version};
+
+    const K: usize = 1 << 10;
+
+    /// A mip chain of four levels: 4K, 2K, 1K and 1K of the title's memory.
+    fn chain() -> Vec<std::ops::Range<usize>> {
+        let mut at = 0usize;
+        [4 * K, 2 * K, K, K]
+            .into_iter()
+            .map(|size| {
+                let span = at..at + size;
+                at += size;
+                span
+            })
+            .collect()
+    }
+
+    /// The levels of a texture the card had no room for: the title holds the
+    /// first two, and the staging buffer holds zeros for the rest. What it
+    /// holds for those is known whatever the read reached, and it does not
+    /// change — which is the whole of what stops a texture streaming in being
+    /// uploaded again at every list that samples it.
+    #[test]
+    fn a_level_that_is_not_the_titles_says_the_same_twice() {
+        let chain = chain();
+        let tiled = vec![7u8; 4 * K];
+        // The read stopped with the levels the title holds: level 2's span is
+        // past it, which is exactly the level that used to read as changed.
+        let held = 0b0011;
+        let once = level_version(chain.get(2), &tiled, 2, held);
+        assert_eq!(once, Some(not_held_version()));
+        assert_eq!(once, level_version(chain.get(2), &tiled, 2, held));
+        // It crosses once, and once only.
+        assert!(needs_upload(once, None));
+        assert!(!needs_upload(once, once));
+    }
+
+    /// A level whose bytes the staging buffer never saw is a level nothing is
+    /// known about: it is sent, and sent again, because the card's copy of a
+    /// level nobody hands bytes to keeps what it had.
+    #[test]
+    fn a_level_the_read_never_reached_is_never_left_home() {
+        let chain = chain();
+        let held = u32::MAX;
+        assert_eq!(level_version(None, &chain_bytes(), 0, held), None);
+        // Held, spaced, and past what was read.
+        assert_eq!(level_version(chain.first(), &[0u8; K], 0, held), None);
+        let seen = Some(blake3::hash(b"what the card holds already"));
+        assert!(needs_upload(None, seen));
+        assert!(needs_upload(None, None));
+    }
+
+    fn chain_bytes() -> Vec<u8> {
+        vec![0u8; 8 * K]
+    }
+
+    /// The zeros of a level the title dropped are not the bytes of a level it
+    /// filled with zeros: were they the same version, a level the title let go
+    /// would keep the card's copy of what it held, and a texture would come
+    /// back as the picture its predecessor left there.
+    #[test]
+    fn the_zeros_written_for_an_empty_level_are_not_the_level_itself() {
+        let span = 0..K;
+        let zeros = vec![0u8; K];
+        assert_ne!(level_version(Some(&span), &zeros, 0, 1), Some(not_held_version()));
+        assert_eq!(level_version(Some(&span), &zeros, 0, 1), Some(blake3::hash(&zeros)));
+    }
+
+    /// The mask counts 32 levels. Past them it says nothing, and a level it
+    /// says nothing about is the title's, as it has always been.
+    #[test]
+    fn the_held_mask_reaches_the_32_levels_it_counts() {
+        assert!(level_held(0, 1));
+        assert!(!level_held(0, 0));
+        assert!(level_held(31, 1 << 31));
+        assert!(!level_held(31, 0));
+        assert!(level_held(32, 0));
+        assert!(level_held(u32::MAX, 0));
+    }
+
+    /// What the plays measured: a frame streams one level in, and one level is
+    /// what the bus carries. Before this, every level of the texture crossed
+    /// at every list that sampled it, the ones the title holds and the ones it
+    /// does not.
+    #[test]
+    fn a_streamed_texture_that_went_quiet_sends_nothing() {
+        let chain = chain();
+        let tiled = vec![3u8; 8 * K];
+        let versions = |held: u32| -> Vec<Option<blake3::Hash>> {
+            chain
+                .iter()
+                .enumerate()
+                .map(|(i, span)| level_version(Some(span), &tiled, i as u32, held))
+                .collect()
+        };
+
+        let held = 0b0011;
+        let first = versions(held);
+        assert!(first.iter().all(Option::is_some), "every level has an answer");
+        assert!(first.iter().all(|v| needs_upload(*v, None)));
+        // Nothing written since: the texture goes quiet and crosses nothing.
+        assert!(versions(held)
+            .iter()
+            .zip(&first)
+            .all(|(now, then)| !needs_upload(*now, *then)));
+
+        // The title streams level 2 in. It is the only one to go over the bus.
+        let streamed = versions(0b0111);
+        let crossing: Vec<usize> = (0..chain.len())
+            .filter(|&i| needs_upload(streamed[i], first[i]))
+            .collect();
+        assert_eq!(crossing, vec![2]);
+    }
 }
 
 #[cfg(test)]

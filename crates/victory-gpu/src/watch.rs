@@ -290,9 +290,54 @@ impl PageNotes {
 const SHARDS: usize = 64;
 const SHARD_PAGES: usize = 256;
 
+/// Whether the journal is kept in parts of [`SHARD_PAGES`] pages each, so
+/// that noting an answer takes the locks of the parts the answer's pages lie
+/// in and leaves the rest of the journal open (`VICTORY_PORT_JOURNAL=0`: one
+/// lock for all of it, as before).
+///
+/// One lock for all of it is what the frame's threads queue behind: noting an
+/// answer holds the whole journal, and 22 of 96 looks at the submitting thread
+/// found it waiting for that lock, one in six of those at the six threads
+/// beside it (run pooloff1). A frame asks the kernel 500 times (127 answered,
+/// 387 refused) and notes some 140 answers, of 6,000 copies refreshed
+/// (dark-g2-hd-probe-20261201-125705); what the parts save of that waiting is
+/// what [`contention::the_parts_of_the_journal_are_asked_about_at_once`]
+/// measures, 600 askings of 3 MB by up to 8 threads on their own memory.
+///
+/// Two things are gated on it besides the waiting, which is why the default
+/// is the parts and not the one lock:
+/// - the round of the heaps' records a submission waits for is begun ahead of
+///   it ([`crate::descriptor::prefetch_heap_sync`]) only with the journal in
+///   parts, because that round walks the same memory the refreshes ask about;
+///   with one lock it is made inline, on the submitting thread, and that is
+///   the frame line's `waiting for the heaps' records` (4.7 to 8.0 ms of a
+///   47 ms preparing there, parts and all);
+/// - what a part's high-water may answer ([`high_water`]) is only the pages of
+///   that part. Measured with the parts, it still answered none of a frame's
+///   2,344 looks (the same run): the notes of one 16 MiB part reach far enough
+///   that a look's pages are older than all of them almost never. Kept as the
+///   switch that says so; the walk is what answers today.
+///
+/// The parts are 16 MiB of address space each and page numbers alias onto
+/// them, which is only a coarser answer: every note of a page is still made
+/// and read under its own part's lock, and a look that spans parts takes
+/// theirs in order ([`Notes::ask`], [`BitsOf`]). All the crate's tests pass
+/// with it on, the eight-thread ones above all (`many_askers_tests` asks
+/// through this very path and asserts that no write is lost between askers).
+///
+/// Measured off the game by [`contention`], which is the same asking of
+/// write-watched memory that a submission's refreshes do, up to 8 threads on
+/// 48 pages of their own: one thread pays 2,43 us of asking with the parts
+/// and 2,32 us with one lock — the parts are worth nothing to a thread that
+/// stands alone, and cost it half a microsecond an asking — but with four
+/// threads the whole battery is 38,3 ms against 49,6 and with eight 64,7 ms
+/// against 92,2, so 23 and 30% of the asking time is the lock rather than
+/// the kernel. A frame asks 500 times with six threads beside the submitting
+/// one, which is where 22 of 96 of its looks waited for the journal.
+#[inline]
 pub(crate) fn partition_journal() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_JOURNAL").is_some_and(|value| value == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_JOURNAL").is_none_or(|v| v != "0"))
 }
 
 fn shard(page: usize) -> usize {
@@ -2554,11 +2599,24 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         return;
     }
     let mut uncommitted_until = from;
-    for block in from..to {
+    let mut block = from;
+    while block < to {
         // (Not one question a block of a region that is not there.)
-        if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
-            continue;
+        if block >= uncommitted_until {
+            // The whole run crossed the end of a region, and within one region
+            // the protection is one and the same: as many blocks as this one
+            // holds are taken with a single asking, rather than one by one.
+            let until = (region_end(block) / BLOCK).min(to);
+            if until > block + 1 && set(block, until) {
+                note(g, block, until);
+                block = until;
+                continue;
+            }
+            if set(block, block + 1) {
+                note(g, block, block + 1);
+                block += 1;
+                continue;
+            }
         }
         PROTECTED.clear(block);
         if block >= uncommitted_until {
@@ -2572,6 +2630,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
                 g.held.insert(block);
             }
         }
+        block += 1;
     }
 }
 
@@ -2631,6 +2690,15 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 }
 
 /// Gives write access back to `blocks`, guarded ones.
+///
+/// They used to be opened one 64 KiB block at a time, and that is what the
+/// protections of a frame cost: 207 blocks were made read-only a frame and
+/// opened again (run dark-g2-hd-probe-20261201-125705, 3.3 ms of changing
+/// protections), a texture of 2.2 MB being 34 of them at some 8 microseconds
+/// each. Contiguous blocks now go in one asking, as [`protect_here`] already
+/// does, kept within the region the runtime reports for the first of them — a
+/// region is of one protection throughout, and what lies past its end is other
+/// memory.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
@@ -2642,7 +2710,10 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         g.clean.remove(block);
         published_clear(block);
     }
-    for &block in blocks {
+    let mut blocks = blocks.to_vec();
+    blocks.sort_unstable();
+    blocks.dedup();
+    let one = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -2655,10 +2726,52 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+    };
+    let mut at = 0;
+    while at < blocks.len() {
+        let from = blocks[at];
+        let mut to = from;
+        while blocks.get(at + 1) == Some(&(to + 1)) {
+            to += 1;
+            at += 1;
+        }
+        at += 1;
+        let bytes = (to - from + 1) * BLOCK;
+        if to > from && region_end(from) >= (to + 1) * BLOCK {
+            let mut old = 0;
+            // SAFETY: blocks we made read-only and of one region.
+            unsafe {
+                if VirtualProtect((from * BLOCK) as *const _, bytes, PAGE_READWRITE, &mut old) != 0 {
+                    if old == PAGE_READONLY {
+                        (from..=to).for_each(|block| PROTECTED.clear(block));
+                        continue;
+                    }
+                    // Not what we left there: as it was, and one by one.
+                    VirtualProtect((from * BLOCK) as *const _, bytes, old, &mut old);
+                }
+            }
+        }
+        (from..=to).for_each(one);
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
         tally(8, started.elapsed().as_nanos() as u64);
+    }
+}
+
+/// The end of the memory region `block` lies in, as the runtime reports it;
+/// `block`'s own address where there is nothing to report, which leaves a run
+/// of blocks to be opened one at a time.
+fn region_end(block: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+    if n != 0 {
+        (info.BaseAddress as usize).saturating_add(info.RegionSize)
+    } else {
+        block * BLOCK
     }
 }
 
@@ -4811,6 +4924,94 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+}
+
+/// What the journal costs the threads that ask about title memory at the
+/// same time, in parts and whole ([`partition_journal`]).
+///
+/// Run one side at a time — the setting is read once a process — with
+/// `cargo test --release -p victory-gpu contention -- --ignored --nocapture`
+/// and `VICTORY_PORT_JOURNAL=0` in the environment for the other. The two
+/// sides as they ran on this PC on 2026-12-01 are in [`partition_journal`].
+///
+/// The memory is each thread's own, so nothing of the runtime's bookkeeping
+/// is shared: what the thread counts change is the journal's lock and
+/// nothing else. That is also its limit — it says what a frame's asking
+/// would cost with the parts and without them, not what a frame costs.
+#[cfg(test)]
+mod contention {
+    use super::{PAGE, partition_journal, writes};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::Instant;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    /// The flag of `VirtualAlloc` that makes the kernel keep a write watch.
+    const WATCH: u32 = 0x20_0000;
+    /// Pages of write-watched memory each thread asks about: 3 MB, the size
+    /// of a copy a frame's refresh stands on.
+    const PAGES: usize = 48;
+    /// Askings each thread makes of its own memory, writing a page before
+    /// each: every one of them has an answer to note. Two seconds of one
+    /// thread's asking is enough for the ratio of the thread counts to mean
+    /// something, which is what the parts are for.
+    const ROUNDS: usize = 6000;
+
+    /// A thread writes a page of its own watched memory and asks about part
+    /// of it, as `many_askers_tests` does; the asking notes what it finds.
+    /// One thread says what the work costs alone, more say what it costs
+    /// beside each other, which is the journal's lock and nothing else of
+    /// the runtime's: the same 48 pages are asked about by nobody else.
+    #[test]
+    #[ignore = "benchmark: cargo test --release -p victory-gpu contention -- --ignored --nocapture"]
+    fn the_parts_of_the_journal_are_asked_about_at_once() {
+        println!("journal in parts: {}", partition_journal());
+        for threads in [1, 4, 8] {
+            // SAFETY: reservations of our own, freed below.
+            let all: Vec<usize> = (0..threads)
+                .map(|_| unsafe {
+                    let at = VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | WATCH, PAGE_READWRITE) as usize;
+                    assert!(at != 0 && at.is_multiple_of(PAGE), "write-watched memory");
+                    at
+                })
+                .collect();
+            let wrote = AtomicUsize::new(0);
+            let began = Instant::now();
+            std::thread::scope(|s| {
+                for (t, at) in all.iter().copied().enumerate() {
+                    let wrote = &wrote;
+                    s.spawn(move || {
+                        let mut seed = t as u64 * 7919 + 1;
+                        let mut next = |n: usize| {
+                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            (seed >> 33) as usize % n
+                        };
+                        for _ in 0..ROUNDS {
+                            let page = next(PAGES);
+                            let from = page - next(page.min(12) + 1);
+                            let to = page + 1 + next((PAGES - page).min(12));
+                            // SAFETY: committed memory of ours; what the other
+                            // threads leave in it does not matter.
+                            unsafe { ((at + page * PAGE + t * 8) as *mut u64).write_volatile(1) };
+                            let (_, found) = writes(at + from * PAGE, at + to * PAGE, false).expect("write-watched");
+                            wrote.fetch_add(found.len(), Relaxed);
+                        }
+                    });
+                }
+            });
+            let us = began.elapsed().as_micros() as f64;
+            let asks = (threads * ROUNDS) as f64;
+            println!(
+                "{threads} threads x {ROUNDS} askings of {PAGES} pages: {:.1} ms, {:.2} us an asking, {} answers noted",
+                us / 1000.0,
+                us / asks,
+                wrote.load(Relaxed),
+            );
+            // SAFETY: the reservations made above.
+            for at in all {
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            }
+        }
     }
 }
 

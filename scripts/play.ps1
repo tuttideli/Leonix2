@@ -10,6 +10,7 @@
 # -FidelityFxDir       AMD SDK 2.4 signedbin folder if installed elsewhere
 # -WarmShaders  warm up to 128 previously used pipelines before running
 # -SettingsFile apply Ultra Low and FSR Quality to the supplied session settings.xml
+# -FrameLog     print per-frame timing to the console/log (adds work while playing)
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 #
@@ -30,6 +31,7 @@ param(
     [switch]$Native,
     [switch]$NoFrameGeneration,
     [switch]$PrepareOnly,
+    [switch]$FrameLog,
     [ValidateSet('auto', 'fsr3', 'fsr4')][string]$Upscaler = 'auto',
     [string]$FidelityFxDir,
     [string]$SettingsFile,
@@ -43,7 +45,7 @@ $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
+    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'faults'; VICTORY_SKIP_PIPELINES = 'none'
 }
 if (!$performanceProfile) { $settings.VICTORY_AMBIENT_HISTORY_LIMIT = '0' }
 if ($Windowed) { $settings.VICTORY_WINDOW_MAX = '1600x900' }
@@ -83,7 +85,11 @@ if ($performanceProfile) {
     $settings.VICTORY_FRAME_SAMPLES = '0'
     $settings.VICTORY_PIPELINE_BOOK = '0'
     $settings.VICTORY_MEMORY_MAP = '0'
-    $settings.VICTORY_LOG = 'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info,victory_gpu::ffx=info'
+    $settings.VICTORY_LOG = if ($FrameLog) {
+        'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info,victory_gpu::ffx=info'
+    } else {
+        'off'
+    }
     $settings.VICTORY_CARD_BUFFERS_MB = '768'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'
     $settings.VICTORY_CARD_SMALL_MB = '256'

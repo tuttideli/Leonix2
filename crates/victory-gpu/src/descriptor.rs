@@ -129,7 +129,49 @@ const SHADER_VISIBLE: u32 = 1;
 ///
 /// Held shared while a heap found here is used (by every thread that writes
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: std::sync::RwLock<Heaps> = std::sync::RwLock::new(Heaps::new());
+
+/// The registered heaps, in both the orders they are looked at in.
+#[cfg(windows)]
+struct Heaps {
+    /// In the order they were made: what a sweep goes through.
+    made: Vec<(u64, u64, usize)>,
+    /// By address: what a slot's heap is looked up in ([`Heaps::find`]).
+    by_start: Vec<(u64, u64, usize)>,
+}
+
+/// The title makes its heaps in the order it likes and their addresses do not
+/// follow that order, so the list a sweep goes through is not the one a slot
+/// is found in. Finding a slot's heap walked the first: every descriptor the
+/// title wrote, and every handle that waited for a texture's host copy
+/// ([`make_waiting`]), against every heap there was ([`Heaps::by_start`]).
+#[cfg(windows)]
+impl Heaps {
+    const fn new() -> Heaps {
+        Heaps { made: Vec::new(), by_start: Vec::new() }
+    }
+
+    /// Notes a heap made at `start` of `size` bytes, living at `at`.
+    fn register(&mut self, start: u64, size: u64, at: usize) {
+        let range = (start, start + size, at);
+        let where_in = self.by_start.partition_point(|&(made, ..)| made < start);
+        self.by_start.insert(where_in, range);
+        self.made.push(range);
+    }
+
+    /// Forgets the heap at `at`, which is being freed.
+    fn let_go(&mut self, at: usize) {
+        self.made.retain(|&(_, _, h)| h != at);
+        self.by_start.retain(|&(_, _, h)| h != at);
+    }
+
+    /// The heap whose range holds `handle`.
+    fn find(&self, handle: u64) -> Option<(u64, u64, usize)> {
+        let at = self.by_start.partition_point(|&(start, ..)| start <= handle).checked_sub(1)?;
+        let heap @ (_, end, _) = self.by_start[at];
+        (handle < end).then_some(heap)
+    }
+}
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
@@ -138,10 +180,7 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 fn mirror(handle: u64) {
     crate::port_descriptors::mark(handle, 32);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(&(_, _, at)) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-    else {
+    let Some((_, _, at)) = heaps.find(handle) else {
         return;
     };
     // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
@@ -197,6 +236,46 @@ fn sync_early() -> Option<std::time::Duration> {
         (ms > 0).then(|| std::time::Duration::from_millis(ms))
     })
 }
+
+/// How long a round asked for by a submission goes on with the heaps none of
+/// its lists bind, once the heaps it does bind are done
+/// (`VICTORY_HEAP_SYNC_TAIL=<ms>`; unset or `0`: no cap, every round sweeps
+/// every heap, which is what the title's records ask for).
+///
+/// Every heap is worth looking at — a shader picks slots by index, and a heap
+/// this submission does not bind holds records a later list reads — but it is
+/// not worth standing between the submission and the card. What a submission
+/// asked for used to be the whole list every time: 37 rounds a frame, each of
+/// them taking a lock and sorting a list of slots per heap, while the
+/// submitting thread waited 3 to 13 ms for records that in the end had not
+/// changed at all (run dark-g2-hd-probe-20261201-125705).
+///
+/// The cap is off by default because of what the plays of the day it went in
+/// showed: a record left for a later round leaves its host slot null, or
+/// showing what it showed before, which is a texture that is black or another
+/// texture's (dark-g2-hd-20261201-144842 and its flicking), and a descriptor
+/// that was never initialized is an invalid call the retail driver answers by
+/// removing the device (0x887A0001, and the layer's own words on it: "All
+/// descriptors of descriptor ranges declared STATIC in a root signature must
+/// be initialized prior to being set on the command list"). The rounds go
+/// back to being the whole list; what is kept of the day's work is that the
+/// heaps a submission binds are done first, so it is not the whole list that
+/// stands between a submission and the card.
+#[cfg(windows)]
+fn sync_tail() -> Option<std::time::Duration> {
+    static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        // No cap is the answer that misses no record: every heap of every
+        // round, the ones this submission binds first ([`sync_tail`]).
+        let ms = std::env::var("VICTORY_HEAP_SYNC_TAIL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64);
+        (ms > 0).then(|| std::time::Duration::from_millis(ms))
+    })
+}
+
+/// Where the sweep of the heaps no submission binds stopped: the round that
+/// follows begins there, so no heap waits for more than a turn of the list.
+#[cfg(windows)]
+static SWEEP_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The thread's work: rounds asked for, rounds done.
 #[cfg(windows)]
@@ -309,6 +388,9 @@ pub(crate) fn begin_sync_heaps(runs: &[&crate::host::HostList]) -> SyncedHeaps {
             }
         }
     }
+    // In order, for a round to pick its heaps out of the list by searching it
+    // instead of walking it with a test per heap ([`sync_heaps`]).
+    heaps.sort_unstable();
     if !start_sync_worker() {
         sync_heaps(0, &[]);
         return SyncedHeaps { round: None, heaps };
@@ -368,11 +450,49 @@ pub(crate) fn sync_heaps(round: u64, required: &[usize]) {
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut order: Vec<_> = heaps.iter().copied().collect();
-    if !required.is_empty() {
-        order.sort_by_key(|&(_, _, at)| if required.contains(&at) { 0 } else { 1 });
-    }
-    for (start, end, at) in order {
+    let all = &heaps.made;
+    HEAPS_LIVE.store(all.len(), Relaxed);
+    // The heaps this submission binds, first: the thread that asked is waiting
+    // for exactly those. Then the rest, from where the last round of a
+    // submission left off, so no heap waits for more than a turn of the list
+    // and none is left unswept ([`sync_tail`]).
+    let bound = |at: usize| required.binary_search(&at).is_ok();
+    let mut order: Vec<(u64, u64, usize, usize)> = Vec::with_capacity(all.len());
+    let (first_tail, tail) = if required.is_empty() {
+        for (n, &heap) in all.iter().enumerate() {
+            let (start, end, at) = heap;
+            order.push((start, end, at, n));
+        }
+        (order.len(), None)
+    } else {
+        let mut bound_heaps = 0;
+        for (n, &(start, end, at)) in all.iter().enumerate() {
+            if bound(at) {
+                order.push((start, end, at, n));
+                bound_heaps += 1;
+            }
+        }
+        let from = SWEEP_CURSOR.load(Relaxed).min(all.len().saturating_sub(1));
+        for k in 0..all.len() {
+            let n = (from + k) % all.len();
+            let (start, end, at) = all[n];
+            if !bound(at) {
+                order.push((start, end, at, n));
+            }
+        }
+        ROUNDS_ASKED.fetch_add(1, Relaxed);
+        (bound_heaps, sync_tail())
+    };
+    for (n, (start, end, at, where_in)) in order.into_iter().enumerate() {
+        if n >= first_tail {
+            if tail.is_some_and(|every| started.elapsed() >= every) {
+                // The heaps behind this one are for the round that follows,
+                // and that one begins right here.
+                SWEEP_CURSOR.store(where_in, Relaxed);
+                break;
+            }
+            HEAPS_SWEPT.fetch_add(1, Relaxed);
+        }
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
         // Heaps allocated by the host are written through descriptor APIs,
@@ -658,6 +778,17 @@ const SYNC_AT_A_TIME: usize = 256;
 #[cfg(windows)]
 pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// Rounds a submission asked for, and heaps it swept behind the ones that
+/// submission binds ([`sync_tail`]).
+#[cfg(windows)]
+static ROUNDS_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static HEAPS_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Shader-visible heaps there were, the last time a round looked.
+#[cfg(windows)]
+static HEAPS_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The same, of [`SYNCED`]'s pages: those in view memory that was guarded;
 /// bytes read; nanoseconds asking what was written, reading it and comparing
 /// it with what was last seen, making views.
@@ -669,8 +800,9 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 static SYNC_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// With the frame line: what [`sync_heaps`] did per frame over `frames`.
-/// Nothing while no heap page changed.
+/// With the frame line: what [`sync_heaps`] did per frame over `frames`. What
+/// it cost is printed even while no heap page changed: the rounds go on being
+/// asked for, and a submission waits for them.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
@@ -687,7 +819,28 @@ pub(crate) fn sync_line(frames: f64) {
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let fallback = SYNC_FALLBACK.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let rounds = ROUNDS_ASKED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let swept = HEAPS_SWEPT.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let live = HEAPS_LIVE.load(std::sync::atomic::Ordering::Relaxed);
+    let [slots, slot_ms] = [0, 1].map(|i| WAITED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     if pages == 0 {
+        // What used to go unprinted: nothing had changed, so nothing was said,
+        // while the rounds cost the submitting thread 3 to 13 ms a frame waiting
+        // for records none of which had changed (run dark-g2-hd-probe-20261201-125705).
+        if micros as f64 / frames > 500.0 || waited as f64 / frames > 500.0 {
+            tracing::info!(
+                "the heaps' records were looked for and nothing had changed: {:.0} rounds a frame asked for by a submission, \
+                 over {live} heaps, of which {:.0} a frame are heaps no submission binds and are swept behind the ones it binds \
+                 (VICTORY_HEAP_SYNC_TAIL); {:.2} ms of work, {:.2} ms waited for by submissions; {:.0} slots that waited for a \
+                 texture's host copy were made in {:.2} ms (VICTORY_HEAP_SYNC=0: not looked for)",
+                rounds,
+                swept,
+                micros as f64 / 1000.0 / frames,
+                waited as f64 / 1000.0 / frames,
+                slots / frames,
+                slot_ms / 1000.0 / frames,
+            );
+        }
         return;
     }
     tracing::info!(
@@ -696,7 +849,8 @@ pub(crate) fn sync_line(frames: f64) {
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
          {:.1} of the blocks guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making; \
-         {:.1} full-heap fallback scans",
+         {:.1} full-heap fallback scans; {:.0} rounds a frame over {live} heaps, {:.0} unbound swept behind the bound ones, \
+         {:.0} waiting slots made in {:.2} ms",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
@@ -714,7 +868,11 @@ pub(crate) fn sync_line(frames: f64) {
         split[2] / 1e6 / frames,
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames,
-        fallback
+        fallback,
+        rounds,
+        swept,
+        slots / frames,
+        slot_ms / 1000.0 / frames
     );
 }
 
@@ -780,6 +938,7 @@ pub(crate) fn lent_heap() -> Option<usize> {
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     heaps
+        .made
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).
         .map(|&(_, _, h)| (h, unsafe { &*(h as *const Heap) }))
@@ -794,7 +953,7 @@ pub(crate) fn lent_heap() -> Option<usize> {
 pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     // SAFETY: registered heaps are live (removed when dropped).
-    heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
+    heaps.made.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
@@ -802,7 +961,7 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if heaps.made.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
@@ -816,6 +975,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<T> {
     let heaps = SHADER_HEAPS.try_read().ok()?;
     let host = heaps
+        .made
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).
         .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
@@ -837,7 +997,7 @@ pub(crate) fn constant_slot(
     size: u32,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if heaps.made.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
@@ -850,7 +1010,7 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
+        heaps.let_go(at);
         crate::port_descriptors::let_go(self.start);
     }
 }
@@ -1362,23 +1522,38 @@ fn wait_for(resource: usize, handle: u64) {
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
+///
+/// The slots are gathered with one look at the map of what waits, and the
+/// heaps are looked at once for all of them: it was a lock of the map and a
+/// walk of every heap for every handle, in the thread that submits, and 1973
+/// slots of a frame were waiting for memory to be made (run 125705).
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+    if made.is_empty() {
+        return;
+    }
+    let slots: Vec<(usize, Vec<u64>)> = {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        made.into_iter()
+            // A texture whose slots another thread made ready for is not there.
+            .filter_map(|resource| waiting.remove(&resource).map(|handles| (resource, handles)))
+            .collect()
+    };
+    if slots.is_empty() {
+        return;
+    }
+    let counted: usize = slots.iter().map(|(_, handles)| handles.len()).sum();
+    WAITED[0].fetch_add(counted as u64, std::sync::atomic::Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    // (The heap stays while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for (resource, handles) in slots {
+        for handle in handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
-            // (Looked up first: the handle is read only while its heap is
-            // there.)
-            // (The heap stays while the lock is held: `mirror`.)
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+            let Some((_, _, at)) = heaps.find(handle) else {
                 continue;
             };
             // SAFETY: a registered heap, live while the lock is held.
@@ -1395,7 +1570,14 @@ pub(crate) fn make_waiting() {
             }
         }
     }
+    drop(heaps);
+    WAITED[1].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Since the last frame line: the slots made of what waited for a texture's
+/// host copy, and the microseconds it took ([`make_waiting`]).
+#[cfg(windows)]
+static WAITED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn record(handle: u64, view: View) {
     if handle == 0 {
@@ -1696,7 +1878,7 @@ pub(crate) extern "system" fn create_heap(
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
+        heaps.register(start, size, at);
         if placed && desc.kind == VIEWS_KIND && heap.written.is_some() {
             crate::port_descriptors::adopt(start, desc.count);
         }

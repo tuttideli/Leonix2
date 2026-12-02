@@ -32,10 +32,34 @@ const BLOCK: u64 = 64 << 20;
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
+/// The same while the card's memory is spilling into the PC's
+/// ([`crate::memory_budget::Budget::spilled`]): 512 MiB.
+///
+/// What the plays measured is a card with no room of its own while this pool
+/// was allowed to hold 4 GiB of blocks with nothing in them, resident
+/// ([`make_block`] asks for that itself): the game's textures went to the PC's
+/// memory and crossed the PCIe at every read instead of staying where they
+/// were made ([`crate::memory_budget`] says the numbers). Sixteen times fewer
+/// is still a stock a frame can cut its textures out of without waiting for a
+/// `CreateHeap` of its own — emptying it is what made frames run without their
+/// textures (runs n08, n11, and the 716 ms block of run 198).
+const SPILL_KEPT: usize = 8;
 /// Fully empty upload blocks kept when there is room in system memory.
 const STAGING_KEPT: usize = 2;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+
+/// Bytes of the texture blocks no texture holds, for the memory line: what the
+/// pool keeps resident of the card's memory for the next textures to be cut
+/// out of ([`spares`], [`crate::memory_budget::spilling`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn idle_bytes() -> u64 {
+    let pool = lock(&TEXTURES);
+    (pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() as u64) * BLOCK
+}
+
+/// Milliseconds a failed block waits before it is asked for again.
+const GROWTH_RETRY: u64 = 500;
 
 const RETURNS_PER_PASS: usize = 256;
 const BLOCKS_PER_PASS: usize = 2;
@@ -44,13 +68,10 @@ const RETURNS_ON_ALLOCATION: usize = 16;
 static ROOM: Mutex<Option<crate::memory_budget::Budget>> = Mutex::new(None);
 static RECLAIMER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
 
-/// Ask a worker to reclaim retired pieces even when streaming is idle.
+/// Ask a worker to reclaim retired pieces even when streaming is idle, and to
+/// keep blocks empty ready for the textures of the next frames ([`warm`]).
 pub(crate) fn room(budget: crate::memory_budget::Budget) {
-    let reclaimer = RECLAIMER.get_or_init(|| {
-        std::thread::Builder::new().name("texture pool reclaim".into()).spawn(reclaim).ok()
-            .map(|handle| handle.thread().clone())
-    });
-    if let Some(worker) = reclaimer {
+    if let Some(worker) = worker() {
         *lock(&ROOM) = Some(budget);
         worker.unpark();
     } else {
@@ -59,11 +80,28 @@ pub(crate) fn room(budget: crate::memory_budget::Budget) {
     }
 }
 
+/// The pool's one worker thread, which trims the pools ([`reclaim_step`]) and
+/// stocks them ([`warm`]). `None`: it could not be started, and every thread
+/// that runs out of room asks the host for a block itself, as it used to.
+fn worker() -> Option<&'static std::thread::Thread> {
+    RECLAIMER
+        .get_or_init(|| {
+            std::thread::Builder::new().name("texture pool reclaim".into()).spawn(reclaim).ok()
+                .map(|handle| handle.thread().clone())
+        })
+        .as_ref()
+}
+
 fn reclaim() {
     let mut budget = None;
     loop {
         budget = lock(&ROOM).take().or(budget);
-        if let Some(sample) = budget && reclaim_step(sample) {
+        let trimmed = match budget {
+            Some(sample) => reclaim_step(sample),
+            None => false,
+        };
+        let warmed = warm();
+        if trimmed || warmed {
             std::thread::park_timeout(std::time::Duration::from_millis(2));
         } else {
             budget = None;
@@ -74,10 +112,10 @@ fn reclaim() {
 
 fn reclaim_step(budget: crate::memory_budget::Budget) -> bool {
     let headroom = budget.system_headroom();
-    let textures = spares(budget.video, crate::host::keep_freed() && !budget.local_limited, headroom);
+    let textures = spares(budget.video, crate::host::keep_freed() && !budget.local_limited, headroom, budget.spilled);
     let (texture_releases, more_textures) = lock(&TEXTURES).maintain(now(), textures);
     SPARES.store(textures, Ordering::Relaxed);
-    let staging = if budget.staging_can_grow() {
+    let staging = if budget.staging_can_grow() && !budget.spilled {
         staging_spares(headroom)
     } else {
         warm_staging(headroom)
@@ -117,12 +155,13 @@ fn warm_staging(headroom: Option<u64>) -> usize {
     }
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool, headroom: Option<u64>) -> usize {
+fn spares(memory: Option<[u64; 4]>, keep: bool, headroom: Option<u64>, spilled: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
             match headroom {
                 Some(bytes) if bytes < 768 << 20 => SPARE,
                 Some(bytes) if bytes < 2 << 30 => 4,
+                _ if spilled => SPILL_KEPT,
                 _ => SPARE_KEPT,
             }
         }
@@ -341,9 +380,15 @@ impl<B: Clone> Pool<B> {
         }
         let block = make.as_mut()?();
         if block.is_none() {
-            self.retry_growth_at = now.saturating_add(500);
+            self.growth_failed(now);
         }
         block
+    }
+
+    /// The host refused a block: the asking is left alone for a while, so that
+    /// a card that cannot take another 64 MiB is not asked once per texture.
+    fn growth_failed(&mut self, now: u64) {
+        self.retry_growth_at = now.saturating_add(GROWTH_RETRY);
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
@@ -356,6 +401,12 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
         i
+    }
+
+    /// Whether a block is worth asking the host for now: the cooldown a failed
+    /// allocation starts ([`Pool::grow`]) is waited out without making one.
+    fn can_grow(&self, now: u64) -> bool {
+        now >= self.retry_growth_at
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
@@ -604,26 +655,7 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), Some(|| {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    }))?;
+    let (piece, heap, again) = take_room(device, info.SizeInBytes, info.Alignment.max(1))?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -660,6 +692,192 @@ pub(crate) unsafe fn texture(
     }
 }
 
+/// A piece of pooled texture memory and the block it lies in: what asks the
+/// host for a block is done with the pool's lock let go.
+///
+/// It used to be done inside it. Making a block is a `CreateHeap` of 64 MiB, a
+/// `MakeResident`, and a copy sent to a queue of ours that is waited for
+/// ([`crate::host::mapped`]): a tenth of a millisecond to some, and the longest
+/// 716 ms of them (run dark-g2-hd-probe-20261201-125705: 11,000 askings over the run,
+/// 10.4 s of them). Every thread cutting a texture of the frame's 2,568 slots
+/// waited behind that with the pool's lock in its hand, and with them the
+/// submitting thread — which is where a stutter in the middle of streaming came
+/// from that nothing else in the frame accounted for.
+///
+/// One thread asks the host at a time ([`MAKING`]), as they did behind the
+/// pool's lock: the pool would else gain a block for every thread that found no
+/// room at once. Blocks go on being made ahead of the need, so that a piece is
+/// never cut from a block the card has only this moment been given ([`Ripe`]) —
+/// but ahead of the need is the worker's business ([`warm`]): a thread that has
+/// its piece already only says the stock is short, and one that has none makes
+/// the block it came for and no more.
+fn take_room(device: &ID3D12Device, len: u64, align: u64) -> Option<(Piece, ID3D12Heap, bool)> {
+    let at = now();
+    let ripe = Ripe::now();
+    if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        return None;
+    }
+    let (found, behind) = {
+        let mut pool = lock(&TEXTURES);
+        let found = pool.take_ripe(len, align, at, ripe, None::<fn() -> Option<ID3D12Heap>>);
+        let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+        // Fewer blocks empty than the pool keeps ahead of the need, and the
+        // cooldown of a failed making is not running.
+        let behind = pool.can_grow(at) && ripe.ahead > 0 && empty < ripe.ahead;
+        (found, behind)
+    };
+    if let Some(found) = found {
+        TAKEN_POOLED.fetch_add(1, Ordering::Relaxed);
+        // The stock is short: the worker is told to bring it back up. The
+        // piece this thread came for is in hand already, and a block made
+        // here would be a block this frame waited for.
+        if behind {
+            ask_worker();
+        }
+        return Some(found);
+    }
+    // Nothing has room for the piece: this thread asks the host for a block.
+    let _making = lock(&MAKING);
+    if !lock(&TEXTURES).can_grow(at) {
+        // A block the host refused a moment ago: the texture goes without a
+        // pooled piece rather than asking again every frame.
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let block = make_block(device);
+    MADE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let mut pool = lock(&TEXTURES);
+    match block {
+        Some(block) => {
+            MADE_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            pool.add(block, ripe.started);
+        }
+        None => pool.growth_failed(at),
+    }
+    let found = pool.take_ripe(len, align, now(), Ripe::now(), None::<fn() -> Option<ID3D12Heap>>);
+    drop(pool);
+    if found.is_some() {
+        TAKEN_POOLED.fetch_add(1, Ordering::Relaxed);
+    }
+    if behind {
+        ask_worker();
+    }
+    found
+}
+
+/// Blocks the frames have found the stock short of, and the worker has not
+/// made yet.
+static WANT: AtomicUsize = AtomicUsize::new(0);
+/// Blocks made at a time by the worker, so that a worker that cannot keep up
+/// does not run away with the card's memory.
+const WARM_LIMIT: usize = 4;
+
+/// Tell the pool's worker that its stock of empty blocks is behind
+/// ([`warm`]). `false`: there is no worker, and the stock stays where it is
+/// until some thread runs out of room and makes a block itself.
+fn ask_worker() -> bool {
+    let Some(worker) = worker() else { return false };
+    WANT.store((WANT.load(Ordering::Relaxed) + 1).min(WARM_LIMIT), Ordering::Relaxed);
+    worker.unpark();
+    true
+}
+
+/// Bring the stock of empty blocks back to what the pool keeps ahead of the
+/// need ([`ahead`]), one block at a time and never with the pool's lock in
+/// hand. Whether there is more of it to do.
+///
+/// This is the same making [`take_room`] does when there is no room at all;
+/// what it is to have it here is the cost of a block: a `CreateHeap` of
+/// 64 MiB, a `MakeResident` and a fence waited for ([`make_block`]), 0.95 ms
+/// of them as a rule and 716 ms the longest (run dark-g2-hd-probe-20261201-125705,
+/// 11,000 askings over it). On the thread that cuts a texture of the frame's
+/// 2,568 slots those are frames without their textures.
+fn warm() -> bool {
+    let asked = WANT.swap(0, Ordering::Relaxed);
+    if asked == 0 {
+        return false;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let mut made = 0;
+    while made < asked {
+        let short = {
+            let pool = lock(&TEXTURES);
+            let ripe = Ripe::now();
+            let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            ripe.ahead > 0 && pool.can_grow(now()) && empty < ripe.ahead
+        };
+        if !short {
+            break;
+        }
+        let Some(block) = make_block(&host.device) else {
+            lock(&TEXTURES).growth_failed(now());
+            break;
+        };
+        WARMED.fetch_add(1, Ordering::Relaxed);
+        // The block is marked with what the card had begun when it was made,
+        // so pieces are cut of it only once those submissions are behind us
+        // (`Ripe`) — it ages while the worker goes on stocking.
+        lock(&TEXTURES).add(block, crate::host::submissions().0);
+        made += 1;
+    }
+    let pool = lock(&TEXTURES);
+    let ripe = Ripe::now();
+    made > 0
+        && ripe.ahead > 0
+        && pool.can_grow(now())
+        && pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() < ripe.ahead
+}
+
+/// A block of the card's texture memory, resident and mapped; `None`: the host
+/// refused, and the cooldown holds the asking off ([`Pool::growth_failed`]).
+/// Who made it, and whether a frame waited for it, is counted by the callers
+/// ([`making`]).
+fn make_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+    {
+        tracing::warn!(error = %e, "a block of texture memory is not resident");
+        return None;
+    }
+    heap
+}
+
+/// The lock a block is made under, apart from the pool's own.
+static MAKING: Mutex<()> = Mutex::new(());
+
+/// Blocks asked of the host by a thread that was cutting a piece of one
+/// ([`take_room`]), the microseconds that asking took, pieces cut of a block
+/// there already without asking anything, and blocks the worker brought up
+/// behind the frames ([`warm`]): since the last [`making`].
+static MADE_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static MADE_US: AtomicU64 = AtomicU64::new(0);
+static TAKEN_POOLED: AtomicU64 = AtomicU64::new(0);
+static WARMED: AtomicU64 = AtomicU64::new(0);
+
+/// For the resource line: what the pool of texture blocks did since the last
+/// one — the blocks a frame asked the host for and the microseconds that took,
+/// the pieces cut without asking anything, and the blocks the worker made.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn making() -> [u64; 4] {
+    [
+        MADE_BLOCKS.swap(0, Ordering::Relaxed),
+        MADE_US.swap(0, Ordering::Relaxed),
+        TAKEN_POOLED.swap(0, Ordering::Relaxed),
+        WARMED.swap(0, Ordering::Relaxed),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,12 +898,22 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true, None), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true, None), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false, None), SPARE);
-        assert_eq!(spares(None, true, None), SPARE);
-        assert_eq!(spares(Some([100, 84, 0, 0]), true, Some(1 << 30)), 4);
-        assert_eq!(spares(Some([100, 84, 0, 0]), true, Some(512 << 20)), SPARE);
+        let room = [7000 << 20, 2000 << 20, 11 << 30, 6 << 30];
+        let plenty = 4 << 30;
+        assert_eq!(spares(Some([100, 84, 0, 0]), true, None, false), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 85, 0, 0]), true, None, false), SPARE);
+        assert_eq!(spares(Some([100, 10, 0, 0]), false, None, false), SPARE);
+        assert_eq!(spares(None, true, None, false), SPARE);
+        assert_eq!(spares(Some([100, 84, 0, 0]), true, Some(1 << 30), false), 4);
+        assert_eq!(spares(Some([100, 84, 0, 0]), true, Some(512 << 20), false), SPARE);
+        // The card's room is what says 4 GiB of them is to be had; a card that
+        // has spilled its memory into the PC's keeps a stock, not a hoard.
+        assert_eq!(spares(Some(room), true, Some(plenty), false), SPARE_KEPT);
+        assert_eq!(spares(Some(room), true, Some(plenty), true), SPILL_KEPT);
+        // The spill does not open the door the card's own fullness closes.
+        assert_eq!(spares(Some([7000 << 20, 6245 << 20, 11 << 30, 6 << 30]), true, Some(plenty), true), SPARE);
+        // And a stock is never asked of a PC with no room for it.
+        assert_eq!(spares(Some(room), true, Some(500 << 20), true), SPARE);
     }
 
     #[test]

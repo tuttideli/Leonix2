@@ -907,6 +907,10 @@ fn log_memory() {
         let [section_reserved, section_committed, physical_views, unique_mapped, aliased] = crate::inplace::backing_usage();
         let [card_buffers, card_compare] = crate::shadow::card_storage();
         let [pool_textures_mib, pool_staging_mib] = crate::pool::memory();
+        // What the pool of texture blocks did: the host is asked for a block
+        // with the pool's lock let go, so the number of askings and the time
+        // they took is what the frames of the run did not wait for.
+        let made = crate::pool::making();
         let (submitted, finished, relay_items, retired_objects, oldest_retired_submissions,
             retired_descriptor_references, retired_descriptor_duplicates_coalesced) = crate::host::memory_owners();
         let budget = crate::memory_budget::last_sample();
@@ -929,6 +933,8 @@ fn log_memory() {
             streaming_scratch_bytes = crate::memory_budget::streaming_scratch_bytes(),
             incremental_texture_upload_parts = crate::texture::incremental::COPIES[0].swap(0, Relaxed),
             incremental_texture_upload_bytes = crate::texture::incremental::COPIES[1].swap(0, Relaxed),
+            incremental_texture_upload_spared_bytes = crate::texture::incremental::COPIES[2].swap(0, Relaxed),
+            incremental_texture_refreshes_skipped = crate::texture::incremental::SKIPPED.swap(0, Relaxed),
             local_budget_bytes = card[0], local_usage_bytes = card[1],
             nonlocal_budget_bytes = card[2], nonlocal_usage_bytes = card[3],
             section_reserved_bytes = section_reserved, section_committed_bytes = section_committed,
@@ -945,6 +951,13 @@ fn log_memory() {
             other_texture_allocation_bytes = textures[1].saturating_sub(kinds[1]),
             staging_piece_bytes = staged[1], texture_heap_bytes = pool_textures_mib << 20,
             staging_heap_bytes = pool_staging_mib << 20, scratch_chunk_bytes = alive[2],
+            // The card's memory the pools keep for nothing: empty texture
+            // blocks resident, and whether the card was said to be spilling
+            // when the pools were last asked (`crate::memory_budget::spilling`).
+            texture_heap_idle_bytes = crate::pool::idle_bytes(),
+            card_spilling = budget.spilled,
+            texture_blocks_made = made[0], texture_block_making_us = made[1],
+            texture_pieces_pooled = made[2], texture_blocks_warmed = made[3],
             scratch_spare_bytes = alive[4], list_upload_bytes = alive[7],
             shader_container_bytes = kept[1], shader_translation_bytes = kept[3], pipeline_library_mapped_bytes = kept[4],
             submitted, finished, relay_items, retired_objects, oldest_retired_submissions,

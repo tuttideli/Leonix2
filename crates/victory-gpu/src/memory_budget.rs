@@ -138,6 +138,34 @@ pub(crate) fn allocation_risk() -> [u64; 2] {
     [RISKY[1].load(Relaxed), RISKY[0].load(Relaxed).saturating_sub(crate::host::now_ms())]
 }
 
+/// The least spill that is worth reacting to, whatever the card's budget: a
+/// few hundred megabytes of it is what a run of the game always has, and
+/// asking the pools for that back only costs the making of it again.
+const SPILL_MIN_BYTES: u64 = 1536 * MIB;
+
+/// How much of a card's spilled memory says the bus, not the card, is the run's
+/// limit: a quarter of what fits the card, and never less than
+/// [`SPILL_MIN_BYTES`] (`VICTORY_SPILL_MB` sets the floor instead).
+///
+/// Why spill is asked on its own and not left to the local tier's line:
+/// on a 6.8 GiB local budget of the Series S profile a play of 2x sat at
+/// 89.7 % of it — under the 97 % that turns [`Budget::local_limited`] on —
+/// while 6.0 to 7.0 GiB of the card's memory had been pushed into the PC's
+/// and every read of it crossed the PCIe (dark-g2-hd-probe-20261201-125705,
+/// 101 samples, `nonlocal_usage_bytes`). The box has no such number: its
+/// memory is unified, and the port's cost is the bus. A layer that only
+/// watches the local tier keeps caching while the frames wait for it.
+fn spilled_at(local_budget: u64) -> u64 {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let floor = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_SPILL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    });
+    floor.unwrap_or_else(|| (local_budget / 4).max(SPILL_MIN_BYTES))
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Budget {
     pub(crate) physical: Option<u64>,
@@ -145,6 +173,10 @@ pub(crate) struct Budget {
     pub(crate) video: Option<[u64; 4]>,
     pub(crate) system_limited: bool,
     pub(crate) local_limited: bool,
+    /// More of the card's memory is in the PC's than the bus can carry
+    /// ([`spilled_at`]): nothing should be kept there for the sake of not
+    /// making it again.
+    pub(crate) spilled: bool,
 }
 
 impl Budget {
@@ -171,7 +203,17 @@ impl Budget {
         let local_limited = video.filter(|v| v[0] != 0).is_some_and(|[budget, usage, ..]| {
             usage >= budget / 100 * if self.local_limited { 91 } else { 97 }
         });
-        Self { physical, commit, video, system_limited, local_limited }
+        // Where it began and where it lets go are the same pair of lines a
+        // tier's own limit keeps: a spill that a trim has barely dented is not
+        // a spill to reopen the caching on, and one that came down to a
+        // quarter of what it was is over.
+        let spilled = video
+            .filter(|v| v[0] != 0)
+            .map_or(self.spilled, |[budget, _, _, spill]| {
+                let at = spilled_at(budget);
+                if self.spilled { spill >= at / 2 } else { spill >= at }
+            });
+        Self { physical, commit, video, system_limited, local_limited, spilled }
     }
 
     pub(crate) fn system_headroom(self) -> Option<u64> {
@@ -193,7 +235,7 @@ impl Budget {
 }
 
 static LAST: Mutex<Budget> = Mutex::new(Budget {
-    physical: None, commit: None, video: None, system_limited: false, local_limited: false,
+    physical: None, commit: None, video: None, system_limited: false, local_limited: false, spilled: false,
 });
 
 /// Inspection leaves the admission policy and its sampling cadence alone.
@@ -209,6 +251,14 @@ pub(crate) fn host_short() -> bool {
     SYSTEM_SHORT.load(Relaxed)
 }
 
+/// Whether the card's memory is spilling into the PC's, as it was at the last
+/// sample: for a question asked of pools rather than of the sampler.
+static SPILLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn spilling() -> bool {
+    SPILLED.load(Relaxed)
+}
+
 pub(crate) fn current() -> Budget {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::coarse_ms();
@@ -220,6 +270,7 @@ pub(crate) fn current() -> Budget {
         let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
         *last = last.observed(system, video);
         SYSTEM_SHORT.store(last.system_limited, Relaxed);
+        SPILLED.store(last.spilled, Relaxed);
         *last
     } else {
         *LAST.lock().unwrap_or_else(|error| error.into_inner())
@@ -319,5 +370,66 @@ mod tests {
         let budget = Budget::default().observed(Some([4 << 30, 4 << 30]), Some([8000, 4000, 1000, 955]));
         assert!(!budget.staging_can_grow());
         assert!(!budget.local_limited);
+    }
+
+    /// The 2x play of the Series S profile, sample for sample: the local tier
+    /// sitting at 89.7 % of its budget, which is not the line
+    /// [`Budget::local_limited`] is drawn at, while 6.0 GiB of the card's
+    /// memory had been pushed into the PC's and crossed the PCIe at every read.
+    #[test]
+    fn spill_is_a_limit_of_its_own_and_not_of_the_local_tier_being_full() {
+        let at = |usage: u64, spill: u64| [7000 * MIB, usage, 11 << 30, spill];
+        let system = Some([4 << 30, 4 << 30]);
+        let calm = Budget::default().observed(system, Some(at(6245 * MIB, 300 * MIB)));
+        assert!(!calm.local_limited && !calm.spilled, "an ordinary run spills a little");
+        let full = calm.observed(system, Some(at(6800 * MIB, 300 * MIB)));
+        assert!(full.local_limited && !full.spilled, "the card being full is its own question");
+        let spilled = calm.observed(system, Some(at(6245 * MIB, 6185 * MIB)));
+        assert!(spilled.spilled && !spilled.local_limited, "the bus can be the limit with room on the card");
+        // A trim that has not taken the spill below half of where it began
+        // (1 750 MiB, a quarter of this budget) is a trim to go on with.
+        assert!(spilled.observed(system, Some(at(6245 * MIB, 900 * MIB))).spilled);
+        assert!(!spilled.observed(system, Some(at(300 * MIB, 850 * MIB))).spilled);
+        // A run the card says nothing to keeps the answer it had: no DXGI,
+        // no verdict, and no pools emptied for a number that is not there.
+        assert!(!Budget::default().observed(system, None).spilled);
+        assert!(Budget { spilled: true, ..Default::default() }.observed(system, None).spilled);
+        // A card with no budget to measure the spill against is not one to ask.
+        assert!(!Budget::default().observed(system, Some([0, 0, 11 << 30, 9 << 30])).spilled);
+    }
+
+    /// The floor is a quarter of the card's own budget, so a big card is not
+    /// asked for its caching over a spill that costs it nothing, and a small
+    /// one is not left to a quarter of nothing.
+    #[test]
+    fn a_quarter_of_the_cards_budget_says_where_it_spilled() {
+        assert_eq!(spilled_at(6958 * MIB), 6958 * MIB / 4);
+        assert_eq!(spilled_at(24 << 30), 6 << 30);
+        assert_eq!(spilled_at(512 * MIB), SPILL_MIN_BYTES);
+        assert_eq!(spilled_at(0), SPILL_MIN_BYTES);
+    }
+
+    /// What the spill is for: the pools keep less of it ([`crate::pool`]). It
+    /// is never an answer about what a frame is reading now — the generated
+    /// frames' history and the lists' staging are admitted by the PC's own
+    /// headroom, and a run that spills 6 GiB of an 8 GiB card has been playing
+    /// at those numbers all along.
+    #[test]
+    fn spilling_asks_the_pools_for_their_stock_and_leaves_a_frames_admission_alone() {
+        let spilled = Budget {
+            physical: Some(4 << 30),
+            commit: Some(4 << 30),
+            video: Some([8 << 30, 7 << 30, 12 << 30, 6 << 30]),
+            spilled: true,
+            ..Default::default()
+        };
+        assert!(spilled.staging_can_grow());
+        assert_eq!(spilled.prefetch_bytes(96 * MIB), 96 * MIB);
+        assert_eq!(spilled.system_headroom(), Some(4 << 30));
+        // The non-local tier's own budget stays a question of its own: filled
+        // to the last megabyte, it is the PC that is out of memory, and that is
+        // the one thing a frame may not be shown for.
+        let full = Budget { video: Some([8 << 30, 7 << 30, 12 << 30, 11_600 * MIB]), ..Default::default() };
+        assert!(!full.staging_can_grow());
     }
 }
