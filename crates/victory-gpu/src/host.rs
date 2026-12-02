@@ -9974,6 +9974,12 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // A buffer of up to 4 MiB lies in a block made once: the allocation,
+        // the residency wait and the mapping are then paid per 64 MiB and not
+        // per buffer, on the thread that asked (`VICTORY_SMALL_BUFFER_POOL`).
+        if let Some(made) = crate::pool::small_upload(&self.device, size) {
+            return Some(made);
+        }
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10965,7 +10971,7 @@ impl Host {
                 }) {
                     Ok((generator, queue)) => (Some(generator), Some(queue)),
                     Err(error) => {
-                        tracing::warn!(%error, "3x frame generation init failed; using FidelityFX");
+                        tracing::warn!(%error, "paced frame generation init failed; using FidelityFX 2x");
                         (None, None)
                     }
                 }
@@ -11161,6 +11167,9 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(made) = crate::pool::small_shared(&self.device, size) {
+            return Some(made);
+        }
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

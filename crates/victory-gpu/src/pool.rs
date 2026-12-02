@@ -121,9 +121,14 @@ fn reclaim_step(budget: crate::memory_budget::Budget) -> bool {
         warm_staging(headroom)
     };
     let (staging_releases, more_staging) = lock(&STAGING).maintain(now(), staging);
+    // Small buffers lie in blocks of their own, of the PC's memory: kept as
+    // their staging is, and none while there is no room for 64 MiB more.
+    let small = if budget.staging_can_grow() && !budget.spilled { SMALL_KEPT } else { 0 };
+    let (upload_releases, more_upload) = lock(&SMALL[SMALL_UPLOAD]).maintain(now(), small);
+    let (shared_releases, more_shared) = lock(&SMALL[SMALL_SHARED]).maintain(now(), small);
     // COM releases, including any driver synchronization, happen without a pool lock.
-    drop((texture_releases, staging_releases));
-    more_textures || more_staging
+    drop((texture_releases, staging_releases, upload_releases, shared_releases));
+    more_textures || more_staging || more_upload || more_shared
 }
 
 fn staging_spares(headroom: Option<u64>) -> usize {
@@ -410,7 +415,14 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.give_at(piece, now + REST);
+    }
+
+    /// Gives `piece` back to be used again from `ready` (ms) on: a piece whose
+    /// buffer was already sent through [`crate::host::retire`] has waited for
+    /// the submissions that could read it, and needs no quarantine of its own.
+    fn give_at(&mut self, piece: Piece, ready: u64) {
+        self.resting.push_back((ready, piece));
     }
 
     /// The staging owner lives in every command list that references the
@@ -540,6 +552,317 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64, speculative: bool) -
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
     Ok(Some((owned, memory.0, piece.start, data)))
+}
+
+/// Small upload and shared buffers cut from blocks made once
+/// (`VICTORY_SMALL_BUFFER_POOL`), after Leonida's `pool::small`.
+///
+/// `Host::upload_buffer` and `Host::shared_buffer` each made a committed
+/// resource: an allocation, a `MakeResident` and a `Map`, on the thread that
+/// asked — the title's threads that translate its lists, and the lane that
+/// submits. A buffer of up to [`SMALL_MOST`] bytes is now a placed resource in
+/// a 64 MiB heap of the same kind: one placement and one mapping, the heap
+/// made resident and waited for once for all the buffers of it
+/// ([`crate::host::mapped`]).
+///
+/// A piece comes back when the device destroys the buffer (an object of ours
+/// the buffer holds says so, as for textures in blocks) and only once every
+/// submission begun or queued by then has run: the piece goes through
+/// [`crate::host::retire`] as an object would, and waits in [`SMALL_BACK`]
+/// until the pool is used again, so that nothing is given back from inside the
+/// device's release. A piece that was used before is zeroed by the CPU before
+/// it is handed out again — a buffer of its own is zeros, and callers count on
+/// that.
+///
+/// Off until asked for, and `VICTORY_AB` can name it: these are the buffers
+/// the title's constants and vertex data lie in, which is what a frame's draws
+/// read.
+const SMALL_MOST: u64 = 4 << 20;
+/// Where buffers lie in a block: whole 64 KiB, as a buffer of its own takes.
+const SMALL_ALIGN: u64 = 64 << 10;
+/// Empty blocks of each kind kept while there is room.
+const SMALL_KEPT: usize = 2;
+/// Buffers in the upload heap (write-combined for the CPU).
+const SMALL_UPLOAD: usize = 0;
+/// Buffers in the PC's memory that the CPU maps write-back and shaders write.
+const SMALL_SHARED: usize = 1;
+
+/// The blocks of each kind of small buffer, and the pieces whose buffers went
+/// and whose submissions have run.
+static SMALL: [Mutex<Pool<ID3D12Heap>>; 2] = [Mutex::new(Pool::new(SMALL_KEPT)), Mutex::new(Pool::new(SMALL_KEPT))];
+static SMALL_BACK: [Mutex<Vec<Piece>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+/// The lock a block of small buffers is made under, apart from its pool's own
+/// ([`MAKING`]).
+static SMALL_MAKING: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+/// Bytes of the pieces buffers hold now, of each kind.
+static SMALL_HELD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Whether small buffers are cut from blocks: on, and `VICTORY_SMALL_BUFFER_POOL=0`
+/// makes each one a committed resource of its own, as before. Promoted from
+/// opt-in after the run of 2026-12-02 played the map with it on and lost
+/// nothing (`small buffers in blocks`: 128 MB of upload and 384 MB of shared
+/// blocks carrying 63 and 280 MB of buffers, against 479 upload and 1157
+/// shared allocations committed before). Like every other lever of this
+/// module it still goes by `VICTORY_AB` when a phase names it.
+fn small_on() -> bool {
+    crate::toggled!("VICTORY_SMALL_BUFFER_POOL")
+}
+
+/// The bytes a buffer of `size` takes in a block, if it is placed in one.
+fn small_piece(size: u64) -> Option<u64> {
+    let len = size.max(1).next_multiple_of(SMALL_ALIGN);
+    (len <= SMALL_MOST).then_some(len)
+}
+
+/// The pool of `kind`, with the pieces whose buffers went free again: they
+/// waited for their submissions through [`crate::host::retire`] already.
+fn small_pool(kind: usize) -> std::sync::MutexGuard<'static, Pool<ID3D12Heap>> {
+    let back = std::mem::take(&mut *lock(&SMALL_BACK[kind]));
+    let mut pool = lock(&SMALL[kind]);
+    for piece in back {
+        pool.give_at(piece, 0);
+    }
+    pool
+}
+
+/// A piece of `len` bytes of `kind` and the block it lies in. One thread asks
+/// the host for a block at a time, and not with its pool's lock in its hand as
+/// [`Pool::take_ripe`] would: making one is a `CreateHeap` of 64 MiB, a
+/// `MakeResident` and a fence waited for, on the thread that translates the
+/// title's lists ([`take_room`] says what that cost the textures).
+fn small_take(device: &ID3D12Device, kind: usize, len: u64) -> Option<(Piece, ID3D12Heap, bool)> {
+    let at = now();
+    let ripe = Ripe::now();
+    if let Some(found) = small_pool(kind).take_ripe(len, SMALL_ALIGN, at, ripe, None::<fn() -> Option<ID3D12Heap>>) {
+        return Some(found);
+    }
+    // Nothing has room for the piece: one thread asks the host for a block.
+    let _making = lock(&SMALL_MAKING[kind]);
+    // A waiter checks again: the thread that asked before it may have made a
+    // block with room for both.
+    let at = now();
+    let mut pool = small_pool(kind);
+    if let Some(found) = pool.take_ripe(len, SMALL_ALIGN, at, Ripe::now(), None::<fn() -> Option<ID3D12Heap>>) {
+        return Some(found);
+    }
+    let block = if staging_growth_allowed() { small_block(device, kind) } else { None };
+    match block {
+        Some(block) => {
+            pool.add(block, ripe.started);
+        }
+        // The host refused, or there was no room to ask: no other attempt for
+        // a while, so that a thread is not left asking per buffer.
+        None => pool.growth_failed(at),
+    }
+    pool.take_ripe(len, SMALL_ALIGN, now(), Ripe::now(), None::<fn() -> Option<ID3D12Heap>>)
+}
+
+/// The heap properties of a kind's blocks: those of its buffers of their own.
+fn small_properties(kind: usize) -> D3D12_HEAP_PROPERTIES {
+    if kind == SMALL_UPLOAD {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    }
+}
+
+/// A block of `kind` of the PC's memory, resident and mapped; `None`: the host
+/// refused, and the cooldown holds the asking off ([`Pool::growth_failed`]).
+fn small_block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: small_properties(kind),
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        tracing::warn!(error = %e, kind, "no block of small buffers");
+        crate::memory_budget::note_allocation_failed();
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+    {
+        tracing::warn!(error = %e, kind, "a block of small buffers is not resident");
+        return None;
+    }
+    heap
+}
+
+/// The object a placed buffer holds: when the device releases it, the buffer
+/// is gone and its piece is on its way back.
+#[repr(C)]
+struct SmallToken {
+    methods: &'static [*const (); 3],
+    references: AtomicU32,
+    kind: usize,
+    piece: Piece,
+}
+
+static SMALL_TOKEN: Methods = Methods([small_query as *const (), small_add_ref as *const (), small_release as *const ()]);
+
+unsafe extern "system" fn small_query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    // SAFETY: COM's arguments.
+    unsafe {
+        if out.is_null() {
+            return HRESULT(0x8000_4003_u32 as i32);
+        }
+        if iid.as_ref().is_some_and(|iid| *iid == IUnknown::IID) {
+            small_add_ref(this);
+            *out = this;
+            return HRESULT(0);
+        }
+        *out = std::ptr::null_mut();
+    }
+    HRESULT(0x8000_4002_u32 as i32)
+}
+
+unsafe extern "system" fn small_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: one of ours, alive while a reference to it is.
+    unsafe { (*this.cast::<SmallToken>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn small_release(this: *mut c_void) -> u32 {
+    // SAFETY: as above; the last reference frees the box it was made as.
+    // (The device may call this on any thread, under its own locks: no lock of
+    // a pool is taken here, and the piece is only set down once its
+    // submissions have run.)
+    unsafe {
+        let left = (*this.cast::<SmallToken>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            let gone = Box::from_raw(this.cast::<SmallToken>());
+            SMALL_HELD[gone.kind].fetch_sub(gone.piece.len, Ordering::Relaxed);
+            crate::host::retire(SmallBack { kind: gone.kind, piece: gone.piece });
+        }
+        left
+    }
+}
+
+/// A buffer's piece on its way back: in its pool's resting list when dropped,
+/// which is after every submission that could read the buffer has run.
+struct SmallBack {
+    kind: usize,
+    piece: Piece,
+}
+
+impl Drop for SmallBack {
+    fn drop(&mut self) {
+        lock(&SMALL_BACK[self.kind]).push(self.piece);
+    }
+}
+
+/// Makes `buffer` give `piece` back when the device destroys it. `false`: it
+/// cannot, and the piece stays taken rather than be reused under a buffer that
+/// may be alive.
+fn small_give_back_with(buffer: &ID3D12Resource, kind: usize, piece: Piece) -> bool {
+    const KEY: GUID = GUID::from_u128(0x4a1f7c93_6b28_4d5e_9f07_c82b3e61da45);
+    let made =
+        Box::into_raw(Box::new(SmallToken { methods: &SMALL_TOKEN.0, references: AtomicU32::new(1), kind, piece }));
+    // SAFETY: a COM object of ours with one reference, which this takes and
+    // drops at the end; the buffer takes its own.
+    unsafe {
+        let object = IUnknown::from_raw(made.cast());
+        if buffer.SetPrivateDataInterface(&KEY, &object).is_err() {
+            std::mem::forget(object);
+            return false;
+        }
+    }
+    true
+}
+
+/// A buffer of `size` bytes of `kind` placed in a block, mapped and all zeros,
+/// and its piece; `None`: too big for a block, or the host refused.
+fn small_place(device: &ID3D12Device, kind: usize, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let len = small_piece(size)?;
+    let (piece, heap, again) = small_take(device, kind, len)?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if kind == SMALL_SHARED { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        ..Default::default()
+    };
+    let state = if kind == SMALL_UPLOAD { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COMMON };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the piece is no one else's, and the heap lives while a piece of
+    // it is taken (the placed buffer holds a reference to it, and so does the
+    // token it is given).
+    let result = unsafe {
+        device
+            .CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut made)
+            .and_then(|()| {
+                made.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data))
+            })
+    };
+    let buffer = match (result, made) {
+        (Ok(()), Some(buffer)) if !data.is_null() => buffer,
+        (result, made) => {
+            if let Err(e) = result {
+                tracing::warn!(error = %e, kind, size, "no small buffer placed in a block");
+            }
+            // Never seen by the card: free at once (the buffer, if any, goes
+            // first, without a token).
+            drop(made);
+            small_pool(kind).give_at(piece, 0);
+            return None;
+        }
+    };
+    if !small_give_back_with(&buffer, kind, piece) {
+        return None;
+    }
+    SMALL_HELD[kind].fetch_add(piece.len, Ordering::Relaxed);
+    let data = data.cast::<u8>();
+    if again {
+        // SAFETY: the mapping holds the buffer's bytes, which are ours alone.
+        unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::book::made(&buffer, || {
+        if kind == SMALL_UPLOAD { "an upload buffer in a block" } else { "a shared buffer in a block" }.into()
+    });
+    Some((buffer, data))
+}
+
+/// An upload buffer of `size` bytes cut from a block, if the gate is on and it
+/// is small enough; `None`: the caller makes one of its own
+/// ([`crate::host::Host::upload_buffer`]).
+pub(crate) fn small_upload(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !small_on() {
+        return None;
+    }
+    small_place(device, SMALL_UPLOAD, size)
+}
+
+/// A shared buffer of `size` bytes cut from a block ([`crate::host::Host::shared_buffer`]).
+pub(crate) fn small_shared(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !small_on() {
+        return None;
+    }
+    small_place(device, SMALL_SHARED, size)
+}
+
+/// For the memory line: MiB of blocks of upload and of shared buffers, and MiB
+/// of the pieces their buffers hold.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn small_memory() -> [u64; 4] {
+    let blocks = |k: usize| lock(&SMALL[k]).blocks() as u64 * (BLOCK >> 20);
+    [
+        blocks(SMALL_UPLOAD),
+        blocks(SMALL_SHARED),
+        SMALL_HELD[SMALL_UPLOAD].load(Ordering::Relaxed) >> 20,
+        SMALL_HELD[SMALL_SHARED].load(Ordering::Relaxed) >> 20,
+    ]
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -942,6 +1265,40 @@ mod tests {
         pool.give_ready(again);
         drop(pool.maintain(0, 0));
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn buffers_of_up_to_four_mebibytes_are_cut_and_larger_ones_are_not() {
+        assert_eq!(small_piece(1), Some(SMALL_ALIGN));
+        assert_eq!(small_piece(0), Some(SMALL_ALIGN));
+        assert_eq!(small_piece(SMALL_ALIGN - 1), Some(SMALL_ALIGN));
+        assert_eq!(small_piece(SMALL_MOST), Some(SMALL_MOST));
+        assert_eq!(small_piece(SMALL_MOST + 1), None);
+        // [`staging`] makes its block through `Host::upload_buffer`: a block
+        // must never be cut out of a block, or the asking would recurse.
+        assert_eq!(small_piece(BLOCK), None);
+    }
+
+    #[test]
+    fn a_small_piece_whose_buffer_was_retired_is_cut_again_without_a_making() {
+        let mut pool: Pool<u32> = Pool::new(SMALL_KEPT);
+        let made = std::cell::Cell::new(0);
+        let mut make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let (first, _, _) = pool.take(BLOCK / 2, SMALL_ALIGN, 0, &mut make).unwrap();
+        let at = first.start;
+        let (_live, _, _) = pool.take(BLOCK / 2, SMALL_ALIGN, 0, &mut make).unwrap();
+        assert_eq!(made.get(), 1, "both halves came from the one block");
+        // A piece whose buffer went through [`crate::host::retire`] waited for
+        // the submissions that could read it: it needs no quarantine of the
+        // pool's own, and the next asking is served from it rather than from a
+        // new 64 MiB heap.
+        pool.give_at(first, 0);
+        let (again, _, _) = pool.take(BLOCK / 2, SMALL_ALIGN, 0, &mut make).unwrap();
+        assert_eq!(made.get(), 1, "the piece was cut again, not a block made");
+        assert_eq!(again.start, at);
     }
 
     #[test]

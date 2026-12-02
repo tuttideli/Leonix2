@@ -28,6 +28,17 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE-APACHE",
 ];
 
+// Source inputs to the local AMD provider build. Each file still passes the
+// size, binary signature and encoded payload checks below.
+const FIDELITYFX_BUILD_SOURCES: &[&str] = &[
+    "scripts/fidelityfx/batch-provider.cpp",
+    "scripts/fidelityfx/batch-smoke.cpp",
+    "scripts/fidelityfx/build-shaders.py",
+    "scripts/fidelityfx/frame-interpolation-batch.patch",
+    "scripts/fidelityfx/frame-interpolation-phase.patch",
+    "scripts/fidelityfx/standalone-provider.patch",
+];
+
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
     "crates/victory-formats/src/bcpack-tables.bin",
@@ -148,7 +159,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let allowed = ALLOWED_NAMES.contains(&name)
+    let allowed = FIDELITYFX_BUILD_SOURCES.contains(&path)
+        || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -234,6 +246,10 @@ mod tests {
     #[test]
     fn accepts_source() {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
+        let bridge = "scripts/fidelityfx/batch-provider.cpp";
+        assert!(check(bridge, b"int main() {}\n").is_empty());
+        assert!(!check(bridge, b"MZ\x90\0").is_empty());
+        assert!(!check("other/provider.cpp", b"int main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
     }

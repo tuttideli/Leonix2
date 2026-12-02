@@ -71,7 +71,9 @@ if ($Fullscreen) { $settings.VICTORY_FULLSCREEN = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($performanceProfile) {
     $settings.VICTORY_CARD_AWAKE = '0'
-    $settings.VICTORY_FRAMEGEN_MULTIPLIER = '2'
+    $settings.VICTORY_FRAMEGEN_MULTIPLIER = '4'
+    $settings.VICTORY_SMALL_BUFFER_POOL = '0'
+    $settings.VICTORY_PRESSURE_COUNT = '1'
     $settings.VICTORY_LATE_WAIT = '3'
     $settings.VICTORY_ASYNC_PRESENT_COPY = '1'
     $settings.VICTORY_INPLACE = '2'
@@ -162,6 +164,8 @@ if (($performanceProfile -or !(Test-Path -LiteralPath $victory -PathType Leaf)) 
     (Test-Path -LiteralPath $validatedBuild -PathType Leaf)) {
     $victory = $validatedBuild
 }
+$visualBuild = Join-Path $PSScriptRoot "..\target\fg-visual\$Build\victory.exe"
+if ($performanceProfile -and (Test-Path -LiteralPath $visualBuild -PathType Leaf)) { $victory = $visualBuild }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
 if ($SettingsFile) { $SettingsFile = (Resolve-Path -LiteralPath $SettingsFile -ErrorAction Stop).Path }
@@ -172,12 +176,16 @@ if ($PrepareOnly) {
         sdk = $settings.VICTORY_FFX_DIR
         frame_generation = $settings.VICTORY_FRAMEGEN -eq '1'
         frame_generation_multiplier_requested = $(if ($settings.VICTORY_FRAMEGEN -eq '1') {
-            # Say the number that was asked for. The runtime hands the panel to its
-            # own presenter only for 3 and 4 and leaves FidelityFX the single
-            # generated frame for anything else, so 4 used to be reported as 2.
+            # The requested multiplier can fall back to the AMD swapchain if
+            # the standalone batch DLL or paced presentation is unavailable.
             $asked = "$($settings.VICTORY_FRAMEGEN_MULTIPLIER)"
             if ($asked -match '^[34]$') { [int]$asked } else { 2 }
         } else { $null })
+        frame_generation_batch_dll = $(if ($settings.VICTORY_FRAMEGEN -eq '1' -and $settings.VICTORY_FRAMEGEN_MULTIPLIER -eq '4') {
+            $batch = $settings.VICTORY_FFX_BATCH_DLL
+            if (!$batch) { $batch = Join-Path $env:LOCALAPPDATA 'victory/victory_fidelityfx_batch_dx12.dll' }
+            if (Test-Path -LiteralPath $batch -PathType Leaf) { $batch }
+        })
         card_awake = $settings.VICTORY_CARD_AWAKE
         warm_shaders = [bool]$WarmShaders
         display_mode = $settings.VICTORY_DISPLAY_MODE

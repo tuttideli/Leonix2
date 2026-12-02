@@ -1,0 +1,145 @@
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/ffx_frameinterpolation.h
+@@ -312,6 +312,8 @@
+ } FfxFrameInterpolationDispatchFlags;
+ 
+ typedef struct FfxFrameInterpolationDispatchDescription {
++    uint32_t                            outputCount;
++    FfxApiResource                      additionalOutputs[2];
+ 
+     uint32_t                            flags;                              ///< combination of FfxFrameInterpolationDispatchFlags
+     FfxCommandList                      commandList;                        ///< The <c><i>FfxCommandList</i></c> to record frame interpolation commands into.
+--- a/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_frameinterpolation_private.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_frameinterpolation_private.h
+@@ -82,7 +82,8 @@
+     float   motionVectorScale[2];
+ 
+     int32_t colorRectBase[2];
+-    int32_t _pad2[2];
++    int32_t advanceHistory;
++    int32_t _pad2;
+ } FrameInterpolationConstants;
+ 
+ typedef struct InpaintingPyramidConstants {
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
+@@ -83,11 +83,13 @@
+         FfxFloat32x2    fMotionVectorScale;
+ 
+         FfxInt32x2      colorRectBase;
+-        FfxInt32x2      _pad2;
++        FfxInt32        advanceHistory;
++        FfxInt32        _pad2;
+     }
+ 
+     // The vector fields keep AMD's half-delta encoding. Convert only when
+     // projecting to a particular point in the interval.
++    FfxBoolean AdvanceHistory() { return advanceHistory != 0; }
+     FfxFloat32 InterpolationPhase() { return interpolationPhase; }
+     FfxFloat32 ToPreviousScale() { return 2.0f * InterpolationPhase(); }
+     FfxFloat32 ToCurrentScale() { return 2.0f * (1.0f - InterpolationPhase()); }
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_setup.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_setup.h
+@@ -27,7 +27,7 @@
+ {
+     // Update reset counters
+     StoreCounter(COUNTER_SPD, 0);
+-    if (all(FFX_EQUAL(iPxPos, FfxInt32x2(0, 0))))
++    if (AdvanceHistory() && all(FFX_EQUAL(iPxPos, FfxInt32x2(0, 0))))
+     {
+         if(Reset() || HasSceneChanged()) {
+             StoreCounter(COUNTER_FRAME_INDEX_SINCE_LAST_RESET, 0);
+--- a/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_provider_fsr3framegeneration.cpp
++++ b/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_provider_fsr3framegeneration.cpp
+@@ -585,6 +585,11 @@
+     case FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION:
+     {
+         const ffxDispatchDescFrameGeneration* desc = reinterpret_cast<const ffxDispatchDescFrameGeneration*>(header);
++        VERIFY(desc->numGeneratedFrames >= 1 && desc->numGeneratedFrames <= 3, FFX_API_RETURN_ERROR_PARAMETER);
++        for (uint32_t i = 0; i < desc->numGeneratedFrames; ++i)
++        {
++            VERIFY(desc->outputs[i].resource, FFX_API_RETURN_ERROR_PARAMETER);
++        }
+         const ffxDispatchDescFrameGenerationPrepareV2* prepDesc = &internal_context->prepareDescriptions[desc->frameID % MAX_QUEUED_FRAMES];
+ 
+         // Detect disjoint frameID values
+@@ -628,6 +633,11 @@
+             fiDispatchDesc.renderSize.width  = prepDesc->renderSize.width;
+             fiDispatchDesc.renderSize.height = prepDesc->renderSize.height;
+             fiDispatchDesc.output = desc->outputs[0];
++            fiDispatchDesc.outputCount = desc->numGeneratedFrames;
++            for (uint32_t i = 1; i < fiDispatchDesc.outputCount; ++i)
++            {
++                fiDispatchDesc.additionalOutputs[i - 1] = desc->outputs[i];
++            }
+             fiDispatchDesc.opticalFlowVector = internal_context->backendInterfaceShared.fpGetResource(&internal_context->backendInterfaceShared, internal_context->sharedResources[FFX_FSR3_RESOURCE_IDENTIFIER_OPTICAL_FLOW_VECTOR]);
+             fiDispatchDesc.opticalFlowSceneChangeDetection = internal_context->backendInterfaceShared.fpGetResource(&internal_context->backendInterfaceShared, internal_context->sharedResources[FFX_FSR3_RESOURCE_IDENTIFIER_OPTICAL_FLOW_SCD_OUTPUT]);
+             fiDispatchDesc.opticalFlowBlockSize = 8;
+--- a/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_frameinterpolation.cpp
++++ b/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_frameinterpolation.cpp
+@@ -1077,12 +1077,6 @@
+     contextPrivate->renderDescription.upscaleSize               = params->displaySize;
+     setupDeviceDepthToViewSpaceDepthParams(contextPrivate, renderDesc, &contextPrivate->constants);
+ 
+-    contextPrivate->contextDescription.backendInterface.fpStageConstantBufferDataFunc(
+-        &contextPrivate->contextDescription.backendInterface,
+-        &contextPrivate->constants,
+-        sizeof(contextPrivate->constants),
+-        &contextPrivate->constantBuffers[FFX_FRAMEINTERPOLATION_CONSTANTBUFFER_IDENTIFIER]);
+-
+     if (contextPrivate->constants.HUDLessAttachedFactor == 1)
+     {
+         contextPrivate->contextDescription.backendInterface.fpRegisterResource(&contextPrivate->contextDescription.backendInterface, &params->currentBackBuffer, contextPrivate->effectContextId, &contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PRESENT_BACKBUFFER]);
+@@ -1118,10 +1112,6 @@
+             &contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_PREVIOUS_FRAME]);
+     }
+ 
+-    // Register output as SRV and UAV
+-    contextPrivate->contextDescription.backendInterface.fpRegisterResource(&contextPrivate->contextDescription.backendInterface, &params->output, contextPrivate->effectContextId, &contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT]);
+-    contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT] = contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT];
+-
+     // set optical flow buffers
+     if (params->opticalFlowScale.x > 0)
+     {
+@@ -1160,8 +1150,24 @@
+ 
+     const bool bExecutePreparationPasses = (false == contextPrivate->constants.Reset);
+ 
+-    // Schedule work for the interpolation command list
+-    {
++    const uint32_t outputCount = params->outputCount ? params->outputCount : 1;
++    for (uint32_t outputIndex = 0; outputIndex < outputCount; ++outputIndex)
++    {
++        const FfxApiResource& output = outputIndex == 0 ? params->output : params->additionalOutputs[outputIndex - 1];
++        const auto outputId = FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT;
++        FFX_VALIDATE(contextPrivate->contextDescription.backendInterface.fpRegisterResource(
++            &contextPrivate->contextDescription.backendInterface, &output,
++            contextPrivate->effectContextId, &contextPrivate->uavResources[outputId]));
++        contextPrivate->srvResources[outputId] = contextPrivate->uavResources[outputId];
++
++        contextPrivate->constants.interpolationPhase = float(outputIndex + 1) / float(outputCount + 1);
++        contextPrivate->constants.advanceHistory = outputIndex == 0;
++        contextPrivate->contextDescription.backendInterface.fpStageConstantBufferDataFunc(
++            &contextPrivate->contextDescription.backendInterface,
++            &contextPrivate->constants,
++            sizeof(contextPrivate->constants),
++            &contextPrivate->constantBuffers[FFX_FRAMEINTERPOLATION_CONSTANTBUFFER_IDENTIFIER]);
++
+         FfxResourceInternal aliasableResources[] = {
+             contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME],
+             contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_X],
+@@ -1291,7 +1297,13 @@
+             scheduleDispatch(contextPrivate, &contextPrivate->pipelineDebugView, displayDispatchSizeX, displayDispatchSizeY);
+         }
+ 
+-        // store current buffer
++        // Subsequent phases reuse scratch images and the original color pair.
++        contextPrivate->contextDescription.backendInterface.fpExecuteGpuJobs(
++            &contextPrivate->contextDescription.backendInterface, params->commandList, contextPrivate->effectContextId);
++    }
++
++    {
++        // Advance the previous-color history once after all phases.
+         {
+             FfxGpuJobDescription copyJobs[] = { {FFX_GPU_JOB_COPY} };
+             FfxResourceInternal  copySources[_countof(copyJobs)] = { contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE] };

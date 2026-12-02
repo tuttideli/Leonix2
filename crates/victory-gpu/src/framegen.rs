@@ -31,6 +31,8 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
+pub(crate) mod batch;
+
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
 
@@ -51,7 +53,7 @@ const SWAPCHAIN_VERSION: u64 = 0x3000b;
 const RGBA8_UNORM: u32 = 10;
 /// Display-resolution motion vectors, motion-vector jitter cancellation,
 /// inverted depth, and infinite depth. The upscale HDR flag is separate.
-const MOTION_DEPTH_FLAGS: u32 = 0b11110;
+pub(crate) const MOTION_DEPTH_FLAGS: u32 = 0b11110;
 /// The FidelityFX resource state of compute reads, and the host's.
 const FFX_COMPUTE_READ: u32 = 1 << 2;
 const HOST_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;

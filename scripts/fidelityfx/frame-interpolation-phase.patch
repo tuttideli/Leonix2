@@ -1,0 +1,168 @@
+--- a/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_frameinterpolation_private.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/internal/ffx_frameinterpolation_private.h
+@@ -76,7 +76,7 @@
+ 
+     float    minMaxLuminance[2];
+     float    fTanHalfFOV;
+-    float   _pad1;
++    float   interpolationPhase;
+ 
+     float   jitter[2];
+     float   motionVectorScale[2];
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
+@@ -77,7 +77,7 @@
+ 
+         FfxFloat32x2    minMaxLuminance;
+         FfxFloat32      fTanHalfFOV;
+-        FfxInt32        _pad1;
++        FfxFloat32      interpolationPhase;
+ 
+         FfxFloat32x2    fJitter;
+         FfxFloat32x2    fMotionVectorScale;
+@@ -85,6 +85,12 @@
+         FfxInt32x2      colorRectBase;
+         FfxInt32x2      _pad2;
+     }
++
++    // The vector fields keep AMD's half-delta encoding. Convert only when
++    // projecting to a particular point in the interval.
++    FfxFloat32 InterpolationPhase() { return interpolationPhase; }
++    FfxFloat32 ToPreviousScale() { return 2.0f * InterpolationPhase(); }
++    FfxFloat32 ToCurrentScale() { return 2.0f * (1.0f - InterpolationPhase()); }
+ 
+     const FfxFloat32x2 Jitter()
+     {
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h
+@@ -46,7 +46,8 @@
+     const FfxFloat32 fDepthSample = LoadDilatedDepth(iPxPos + iDistortionPixelOffset);
+     const FfxFloat32x2 fGameMotionVector = LoadDilatedMotionVector(iPxPos + iDistortionPixelOffset);
+     const FfxFloat32x2 fMotionVectorHalf = fGameMotionVector * 0.5f;
+-    const FfxFloat32x2 fInterpolatedLocationUv = fUvInScreenSpace + fMotionVectorHalf;
++    const FfxFloat32x2 fToInterpolated = fMotionVectorHalf * ToCurrentScale();
++    const FfxFloat32x2 fInterpolatedLocationUv = fUvInScreenSpace + fToInterpolated;
+ 
+     const FfxFloat32 fViewSpaceDepth = ConvertFromDeviceDepthToViewSpace(fDepthSample);
+     const FfxUInt32 uHighPriorityFactorPrimary = getPriorityFactorFromViewSpaceDepth(fViewSpaceDepth);
+@@ -79,14 +80,14 @@
+ 
+     // Update secondary vectors
+     // Main purpose of secondary vectors is to improve quality of inpainted vectors
+-    const FfxBoolean bWriteSecondaryVectors = length(fMotionVectorHalf * RenderSize()) > FFX_FRAMEINTERPOLATION_EPSILON;
++    const FfxBoolean bWriteSecondaryVectors = length(fToInterpolated * RenderSize()) > FFX_FRAMEINTERPOLATION_EPSILON;
+     if (bWriteSecondaryVectors)
+     {
+         FfxBoolean bWriteSecondary = true;
+         FfxUInt32 uNumPrimaryHits = 0;
+         const FfxFloat32 fSecondaryStepScale = length(1.0f / RenderSize());
+         const FfxFloat32x2 fStepMv = normalize(fGameMotionVector);
+-        const FfxFloat32 fBreakDist = ffxMin(length(fMotionVectorHalf), length(FfxFloat32x2(0.5f, 0.5f)));
++        const FfxFloat32 fBreakDist = ffxMin(length(fToInterpolated), length(FfxFloat32x2(0.5f, 0.5f)));
+ 
+         for (FfxFloat32 fMvScale = fSecondaryStepScale; fMvScale <= fBreakDist && bWriteSecondary; fMvScale += fSecondaryStepScale)
+         {
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_optical_flow_vector_field.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_optical_flow_vector_field.h
+@@ -49,7 +49,7 @@
+ 
+         const FfxUInt32x2 packedVectorPrimary = PackVectorFieldEntries(true, uHighPriorityFactor, uLowPriorityFactor, fMotionVectorHalf);
+ 
+-        BilinearSamplingData bilinearInfo = GetBilinearSamplingData(fUv + fMotionVectorHalf, GetOpticalFlowSize2());
++        BilinearSamplingData bilinearInfo = GetBilinearSamplingData(fUv + fMotionVectorHalf * ToCurrentScale(), GetOpticalFlowSize2());
+         for (FfxInt32 iSampleIndex = 0; iSampleIndex < 4; iSampleIndex++)
+         {
+             const FfxInt32x2 iOffset = bilinearInfo.iOffsets[iSampleIndex];
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h
+@@ -57,7 +57,7 @@
+     FfxFloat32x2 fMotionVector = LoadDilatedMotionVector(iPxPos + iDistortionPixelOffset);
+     FfxFloat32   fDilatedDepth = LoadDilatedDepth(iPxPos + iDistortionPixelOffset);
+ 
+-    ReconstructPrevDepth(iPxPos, 1, fDilatedDepth, fMotionVector * 0.5f, RenderSize());
++    ReconstructPrevDepth(iPxPos, 1, fDilatedDepth, fMotionVector * (1.0f - InterpolationPhase()), RenderSize());
+ }
+ 
+ #endif // FFX_FRAMEINTERPOLATION_RECONSTRUCT_PREVIOUS_DEPTH_H
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h
+@@ -362,8 +362,8 @@
+         vfElement.bInPainted            = true;
+     }
+ 
+-    vfElement.bNegOutside = !IsUvInside(fUv - vfElement.fMotionVector);
+-    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector);
++    vfElement.bNegOutside = !IsUvInside(fUv - vfElement.fMotionVector * ToCurrentScale());
++    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector * ToPreviousScale());
+     vfElement.fVelocity   = length(vfElement.fMotionVector);
+ }
+ #endif
+@@ -409,8 +409,8 @@
+         vfElement.uLowPriorityFactor /= fWeightSum;
+     }
+ 
+-    vfElement.bNegOutside = !IsUvInside(fUv - vfElement.fMotionVector);
+-    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector);
++    vfElement.bNegOutside = !IsUvInside(fUv - vfElement.fMotionVector * ToCurrentScale());
++    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector * ToPreviousScale());
+     vfElement.fVelocity   = length(vfElement.fMotionVector);
+ }
+ #endif
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
+@@ -125,8 +125,8 @@
+     VectorFieldEntry gameMv;
+     LoadInpaintedGameFieldMv(fDepthUv, gameMv);
+ 
+-    const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector, fDilatedDepth);
+-    const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector, fDilatedDepth);
++    const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector * ToPreviousScale(), fDilatedDepth);
++    const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector * ToCurrentScale(), fDilatedDepth);
+     FfxFloat32x2 fDisocclusionMask = FfxFloat32x2(fDepthClipInterpolatedToPrevious, fDepthClipInterpolatedToCurrent);
+ 
+     fDisocclusionMask = FfxFloat32x2(FFX_GREATER_THAN_EQUAL(fDisocclusionMask, ffxBroadcast2(FFX_FRAMEINTERPOLATION_EPSILON)));
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+@@ -100,11 +100,11 @@
+     // Binarize disucclusion factor
+     FfxFloat32x2 fDisocclusionFactor = FfxFloat32x2(FFX_EQUAL(ffxSaturate(SampleDisocclusionMask(fLrUvInUpscalerOutputSpace).xy), FfxFloat32x2(1.0, 1.0)));
+ 
+-    InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
+-    InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
++    InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * ToPreviousScale() * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
++    InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * ToCurrentScale() * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
+ 
+-    InterpolationSourceColor fPrevColorOF = SampleTextureBilinear(false, fUvInScreenSpace, +ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
+-    InterpolationSourceColor fCurrColorOF = SampleTextureBilinear(true, fUvInScreenSpace, -ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
++    InterpolationSourceColor fPrevColorOF = SampleTextureBilinear(false, fUvInScreenSpace, +ofMv.fMotionVector * ToPreviousScale() * fUvLetterBoxScale, DisplaySize());
++    InterpolationSourceColor fCurrColorOF = SampleTextureBilinear(true, fUvInScreenSpace, -ofMv.fMotionVector * ToCurrentScale() * fUvLetterBoxScale, DisplaySize());
+ 
+     FfxFloat32 fDisoccludedFactor = 0.0f;
+ 
+@@ -116,9 +116,9 @@
+         // Inpaint in bi-directional disocclusion areas
+         updateInPaintingWeight(fInPaintingWeight, FfxFloat32(length(fDisocclusionFactor) <= FFX_FRAMEINTERPOLATION_EPSILON));
+ 
+-        FfxFloat32 t = 0.5f;
+-        t += 0.5f * (1 - (fDisocclusionFactor.x));
+-        t -= 0.5f * (1 - (fDisocclusionFactor.y));
++        FfxFloat32 t = InterpolationPhase();
++        t += (1.0f - InterpolationPhase()) * (1 - (fDisocclusionFactor.x));
++        t -= InterpolationPhase() * (1 - (fDisocclusionFactor.y));
+         // Say if fDisocclusionFactor.x is 1 and fDisocclusionFactor.y = 0, then t will be 0. fInterpolatedColor will be entirely from fPrevColorGame 
+         fInterpolatedColor = ffxLerp(fPrevColorGame.fRaw, fCurrColorGame.fRaw, ffxSaturate(t));
+         fDisoccludedFactor = ffxSaturate(1 - ffxMin(fDisocclusionFactor.x, fDisocclusionFactor.y));
+@@ -139,11 +139,11 @@
+ 
+     {
+ 
+-        FfxFloat32 ofT = 0.5f;
++        FfxFloat32 ofT = InterpolationPhase();
+ 
+         if (fPrevColorOF.fBilinearWeightSum > 0 && fCurrColorOF.fBilinearWeightSum > 0)
+         {
+-            ofT = 0.5f;
++            ofT = InterpolationPhase();
+         }
+         else if (fPrevColorOF.fBilinearWeightSum > 0)
+         {

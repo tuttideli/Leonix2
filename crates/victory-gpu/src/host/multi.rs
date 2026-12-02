@@ -1,10 +1,11 @@
-//! Experimental two-intermediate-frame presentation on the normal DXGI chain.
+//! Multiple-frame presentation on the normal DXGI chain.
 
 use super::*;
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::core::s;
 
+mod amd;
 mod display;
 
 use display::Display;
@@ -18,8 +19,8 @@ pub(super) const IMAGES: usize = 4;
 const SRVS: u32 = 7;
 
 /// How many images the run wants shown for every frame the title rendered.
-/// `3` and `4` interpolate two or three of our own between the rendered pair;
-/// anything else leaves the presentation to FidelityFX, which shows one.
+/// The original presenter supplies 3x, the analytical AMD batch supplies 4x,
+/// and the AMD swapchain supplies 2x.
 fn multiplier() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| {
@@ -73,6 +74,14 @@ pub(super) fn cadence(period: Duration, wanted: usize, retrace_us: u64) -> (usiz
         *offset = ((2 * i as u64 * span as u64 + images) / (2 * images)) as u32;
     }
     (count, offsets)
+}
+
+/// Reconstruct a pixel at the phase that will actually be shown. The real
+/// frame of the previous packet occupies the unused refreshes at the start.
+fn interpolation_phase(index: usize, count: usize, offsets: &[u32; IMAGES], period: Duration, retrace_us: u64) -> f32 {
+    let span = (period.as_micros() / u128::from(retrace_us.max(1))) as u32;
+    let first = span.saturating_sub(offsets[count]);
+    (first + offsets[index]) as f32 / span.max(1) as f32
 }
 
 /// Whether to read the title's motion vectors the other way around. FidelityFX
@@ -154,8 +163,8 @@ const SETTINGS_WORDS: u32 = 24;
 const _: () = assert!(std::mem::size_of::<Settings>() == SETTINGS_WORDS as usize * 4);
 
 pub(super) struct Interpolator {
-    root: ID3D12RootSignature,
-    pipeline: ID3D12PipelineState,
+    legacy_pipeline: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+    amd: Option<amd::Presenter>,
     slots: Vec<Slot>,
     increment: usize,
     history: Option<History>,
@@ -171,8 +180,19 @@ unsafe impl Send for Interpolator {}
 
 impl Interpolator {
     pub(super) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        let (root, pipeline) = crate::compose::pipeline(host, format, SOURCE, s!("ps"))?;
-        let slots = (0..SLOTS).map(|_| {
+        Self::with_multiplier(host, format, multiplier())
+    }
+
+    fn with_multiplier(host: &Host, format: DXGI_FORMAT, multiplier: u32) -> windows::core::Result<Self> {
+        let legacy_pipeline = if multiplier == 4 {
+            if format != DXGI_FORMAT_R8G8B8A8_UNORM || !crate::framegen::batch::available() {
+                return Err(windows::core::Error::empty());
+            }
+            None
+        } else {
+            Some(crate::compose::pipeline(host, format, SOURCE, s!("ps"))?)
+        };
+        let slots = (0..if legacy_pipeline.is_some() { SLOTS } else { 0 }).map(|_| {
             let list = host.new_list()?;
             list.close();
             // SAFETY: allocating a dedicated shader-visible heap on a live device.
@@ -186,9 +206,9 @@ impl Interpolator {
         }).collect::<windows::core::Result<Vec<_>>>()?;
         // SAFETY: querying a live device.
         let increment = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-        tracing::info!(multiplier = multiplier(), "experimental interpolated frame generation presenter ready");
+        tracing::info!(multiplier, "paced frame generation presenter ready");
         Ok(Self {
-            root, pipeline, slots, increment: increment as usize, history: None, format,
+            legacy_pipeline, amd: None, slots, increment: increment as usize, history: None, format,
             display: None, last: None, period: None,
         })
     }
@@ -202,13 +222,14 @@ impl Interpolator {
         }
         if self.display.is_none() {
             self.display = Some(Display::start(host, queue, chain, size, format)?);
-            tracing::info!(?size, "experimental 3x presentation worker ready");
+            tracing::info!(?size, multiplier = multiplier(), "paced presentation worker ready");
         }
         Ok(())
     }
 
     pub(super) fn detach(&mut self) {
         self.display = None;
+        self.amd = None;
         self.invalidate();
     }
 
@@ -221,6 +242,7 @@ impl Interpolator {
             history.frame = None;
             history.motion_jitter = None;
         }
+        if let Some(amd) = &mut self.amd { amd.invalidate(); }
         self.last = None;
         self.period = None;
     }
@@ -237,6 +259,7 @@ impl Interpolator {
         input: Option<&crate::framegen::Inputs>,
     ) -> windows::core::Result<()> {
         let Some(input) = input else { self.invalidate(); return Ok(()) };
+        if self.legacy_pipeline.is_none() { return Ok(()) }
         let Some((color, motion, depth)) = input_views(scene, input) else {
             self.invalidate();
             return Ok(());
@@ -314,15 +337,43 @@ impl Interpolator {
         frame: u64,
     ) {
         let now = Instant::now();
-        let Some(elapsed) = self.last.replace(now).map(|at| at.elapsed()) else { return };
-        if elapsed > Duration::from_millis(180) {
+        let elapsed = self.last.replace(now).map_or(Duration::ZERO, |at| at.elapsed());
+        let discontinuity = elapsed.is_zero() || elapsed > Duration::from_millis(180);
+        if discontinuity {
             self.period = None;
-            return;
+            if let Some(amd) = &mut self.amd { amd.invalidate(); }
+            if self.legacy_pipeline.is_some() { return }
         }
         let retrace = retrace_us();
         let expected = self.period;
         let period = expected.map_or(elapsed, |previous| previous.mul_f64(0.75) + elapsed.mul_f64(0.25));
-        self.period = Some(period);
+        self.period = (!discontinuity).then_some(period);
+        let wanted = interpolation_budget(intermediates(), elapsed, expected, Duration::from_micros(retrace));
+        let (generated, offsets) = cadence(period, wanted, retrace);
+        let Some((root, pipeline)) = &self.legacy_pipeline else {
+            // The paced 4x path replaces the in-house interpolator entirely.
+            let desc = unsafe { output.native().GetDesc() };
+            let size = [desc.Width as u32, desc.Height];
+            if !self.amd.as_ref().is_some_and(|amd| amd.matches(size, input)) {
+                if !crate::memory_budget::current().staging_can_grow() { return }
+                self.amd = amd::Presenter::new(host, size, input).ok();
+            }
+            let Some(amd) = &mut self.amd else { return };
+            match amd.record(host, output, scene, input, frame, if discontinuity { 0 } else { generated }) {
+                Ok(0) => {}
+                Ok(actual) => {
+                    output.period = period;
+                    output.offsets = offsets;
+                    output.retrace = Duration::from_micros(retrace);
+                    output.generated = actual;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "FidelityFX 4x invalidated; presenting the real frame");
+                    self.amd = None;
+                }
+            }
+            return;
+        };
         let Some(history) = &self.history else { return };
         let Some((last, previous)) = history.frame else { return };
         if !continuous(last, &previous, frame, &input.frame) || !crate::memory_budget::current().staging_can_grow() {
@@ -335,17 +386,17 @@ impl Interpolator {
         };
         let finished = FINISHED.load(Ordering::Acquire);
         let Some(slot) = self.slots.iter_mut().find(|slot| slot.submitted <= finished) else { return };
-        let wanted = interpolation_budget(intermediates(), elapsed, expected, Duration::from_micros(retrace));
-        let (generated, offsets) = cadence(period, wanted, retrace);
         if generated == 0 {
             return;
         }
-        let images: [_; IMAGES - 1] = std::array::from_fn(|i| output.image(i));
+        let images: [_; IMAGES - 1] = std::array::from_fn(|i| {
+            (output.image(i), interpolation_phase(i, generated, &offsets, period, retrace))
+        });
         slot.list.reset();
         let shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32;
         slot.list.settle(&input.depth, shader);
         slot.list.settle(&input.motion, shader);
-        slot.record(host, &self.root, &self.pipeline, self.increment, scene, &views, settings, &images[..generated]);
+        slot.record(host, root, pipeline, self.increment, scene, &views, settings, &images[..generated]);
         slot.list.close();
         slot.submitted = host.execute_own(&slot.list);
         output.period = period;
@@ -498,7 +549,7 @@ impl Slot {
         scene: &Scene<'_>,
         views: &[View<'_>; SRVS as usize],
         mut settings: Settings,
-        images: &[&ID3D12Resource],
+        images: &[(&ID3D12Resource, f32)],
     ) {
         let [width, height] = settings.output_size;
         let shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -544,9 +595,9 @@ impl Slot {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: width, Height: height, MaxDepth: 1.0, ..Default::default() }]);
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
-            for (index, &back) in images.iter().enumerate() {
+            for &(back, fraction) in images {
                 self.list.keep(back);
-                settings.fraction = (index + 1) as f32 / (images.len() + 1) as f32;
+                settings.fraction = fraction;
                 list.SetGraphicsRoot32BitConstants(1, SETTINGS_WORDS, (&raw const settings).cast(), 0);
                 list.ResourceBarrier(&[transition(back, present, target)]);
                 list.OMSetRenderTargets(1, Some(&host.rtv(Some(back), None)), false, None);
@@ -564,6 +615,18 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_times_motion_tracks_the_displayed_refreshes() {
+        for (period, expected) in [(67, [0.25, 0.5, 0.75]), (85, [0.2, 0.4, 0.8])] {
+            let period = Duration::from_millis(period);
+            let (count, offsets) = cadence(period, 3, 16_666);
+            assert_eq!(count, 3);
+            for (i, t) in expected.into_iter().enumerate() {
+                assert_eq!(interpolation_phase(i, count, &offsets, period, 16_666), t);
+            }
+        }
+    }
 
     #[test]
     fn every_image_needs_a_refresh_of_its_own() {
@@ -718,6 +781,11 @@ mod tests {
     /// reads them back. `None` when the machine has no D3D12 device to ask.
     #[cfg(feature = "diagnostics")]
     fn interpolated(frames: &Frames) -> Option<Pics> {
+        interpolated_at(frames, &[1.0 / 3.0, 2.0 / 3.0])
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn interpolated_at(frames: &Frames, phases: &[f32]) -> Option<Pics> {
         let host = super::super::host()?;
         let [width, height] = frames.size;
         let (rgba, mv, z) = (
@@ -727,7 +795,7 @@ mod tests {
         );
         let shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        let mut interpolator = Interpolator::new(host, rgba).ok()?;
+        let mut interpolator = Interpolator::with_multiplier(host, rgba, 3).ok()?;
         let setup = host.new_list().ok()?;
         let surface = |format: DXGI_FORMAT, state, size: [u32; 2]| {
             let desc = D3D12_RESOURCE_DESC {
@@ -774,11 +842,10 @@ mod tests {
         setup.close();
         host.execute(&[&setup]);
 
-        let outputs = [
-            surface(rgba, D3D12_RESOURCE_STATE_PRESENT, frames.size)?,
-            surface(rgba, D3D12_RESOURCE_STATE_PRESENT, frames.size)?,
-        ];
-        let images = [&outputs[0], &outputs[1]];
+        let outputs: Vec<_> = phases.iter()
+            .map(|_| surface(rgba, D3D12_RESOURCE_STATE_PRESENT, frames.size))
+            .collect::<Option<_>>()?;
+        let images: Vec<_> = outputs.iter().zip(phases.iter().copied()).collect();
         let views = [
             (Some(&a), rgba), (Some(&b), rgba), (Some(&bv), mv), (Some(&bz), z),
             (Some(&av), mv), (Some(&az), z), (Some(&ui), rgba),
@@ -797,9 +864,10 @@ mod tests {
             flow_radius: frames.flow_radius,
         };
         let scene = Scene { color: &b, state: shader, overlay: Some((&ui, shader, rgba)) };
+        let (root, pipeline) = interpolator.legacy_pipeline.as_ref()?;
         let slot = &mut interpolator.slots[0];
         slot.list.reset();
-        slot.record(host, &interpolator.root, &interpolator.pipeline, interpolator.increment, &scene, &views, settings, &images);
+        slot.record(host, root, pipeline, interpolator.increment, &scene, &views, settings, &images);
         slot.list.close();
         host.execute(&[&slot.list]);
 
@@ -874,6 +942,45 @@ mod tests {
                 "intermediate {index} carried an old surface over a changed one");
             assert_eq!(pic[0][0], [0, 128, 0, 255], "the hud of intermediate {index}");
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn all_three_intermediates_move_the_silhouette_and_keep_the_hud() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let frames = Frames {
+            older: vec![(area(1, 0, 7, 1), red)],
+            newer: vec![(area(5, 0, 11, 1), red)],
+            older_motion: vec![(area(1, 0, 7, 1), [-4.0, 0.0, 0.0, 0.0])],
+            newer_motion: vec![(area(5, 0, 11, 1), [-4.0, 0.0, 0.0, 0.0])],
+            older_depth: vec![(area(1, 0, 7, 1), [0.2; 4])],
+            newer_depth: vec![(area(5, 0, 11, 1), [0.2; 4])],
+            hud: vec![(area(0, 0, 1, 1), [0.0, 0.5, 0.0, 0.5])],
+            ..Frames::default()
+        };
+        let pics = interpolated_at(&frames, &[0.25, 0.5, 0.75]).expect("D3D12 readback for the 4x presenter");
+        assert_eq!(pics.len(), 3);
+        for (index, pic) in pics.iter().enumerate() {
+            assert_eq!(pic[0][0], [0, 128, 0, 255]);
+            for (x, pixel) in pic[0].iter().enumerate().skip(1) {
+                let expected = if (2 + index..8 + index).contains(&x) { [255, 0, 0, 255] } else { [0, 0, 0, 255] };
+                assert_eq!(*pixel, expected, "intermediate {index}, pixel {x}");
+            }
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn an_unproved_older_sample_does_not_flash_across_four_times_phases() {
+        let frames = Frames {
+            older_fill: [1.0, 0.0, 0.0, 1.0],
+            newer_fill: [0.0, 0.0, 1.0, 1.0],
+            newer_motion: vec![(area(0, 0, 12, 2), [13.0, 0.0, 0.0, 0.0])],
+            predicted: false,
+            ..Frames::default()
+        };
+        let pics = interpolated_at(&frames, &[0.25, 0.5, 0.75]).expect("D3D12 readback for the 4x presenter");
+        assert!(pics.iter().flatten().flatten().all(|pixel| *pixel == [0, 0, 255, 255]));
     }
 
     /// A surface that moves by a whole texel with honest vectors carries its edge

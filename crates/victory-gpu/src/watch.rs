@@ -3109,23 +3109,9 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// ([`title_memory_remapping`]).
 pub struct Remapping(Option<std::sync::RwLockWriteGuard<'static, ()>>);
 
-static MAPPING_EVENT: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-static MAPPING_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// Epoch of the last completed transaction. A new mapping may begin immediately.
 pub(crate) fn mapping_epoch() -> u64 {
     changes() / 2
-}
-
-/// Wait only on an upload worker, outside any mapping or staging guard.
-pub(crate) fn wait_for_mapping(epoch: u64, timeout: std::time::Duration) -> bool {
-    use std::sync::atomic::Ordering::SeqCst;
-    let guard = MAPPING_EVENT.0.lock().unwrap_or_else(|e| e.into_inner());
-    MAPPING_WAITERS.fetch_add(1, SeqCst);
-    drop(MAPPING_EVENT.1.wait_timeout_while(guard, timeout, |_| mapping_epoch() == epoch)
-        .unwrap_or_else(|e| e.into_inner()));
-    MAPPING_WAITERS.fetch_sub(1, SeqCst);
-    mapping_epoch() != epoch
 }
 
 impl Drop for Remapping {
@@ -3137,10 +3123,7 @@ impl Drop for Remapping {
         use std::sync::atomic::Ordering::SeqCst;
         CHANGES.fetch_add(1, SeqCst);
         drop(self.0.take());
-        if MAPPING_WAITERS.load(SeqCst) > 0 {
-            let _guard = MAPPING_EVENT.0.lock().unwrap_or_else(|e| e.into_inner());
-            MAPPING_EVENT.1.notify_all();
-        }
+        crate::texture::ahead::mapping_changed();
     }
 }
 
@@ -4372,26 +4355,6 @@ mod tests {
         }
     }
 
-    /// Whether a protection of [`two_views`]' pages is one for every view of
-    /// them: on some Windows builds the protection of a section's page is a
-    /// property of the page, so opening a view opens the others with it and
-    /// nothing [`open`] does can leave one read-only. (The CI runner answers
-    /// yes; a desktop build, no. Such a machine is what the
-    /// `VICTORY_OPEN_ONE_VIEW=0` shape describes: writes are still seen at
-    /// every view, and one asking opens the page for all of them.)
-    fn views_share_a_protection(one: usize, two: usize) -> bool {
-        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-        let mut old = 0;
-        // SAFETY: our views; `two` is made read-only and put back as it was
-        // found, and `one` is only looked at.
-        unsafe {
-            VirtualProtect(two as *const _, BLOCK, PAGE_READONLY, &mut old);
-            let shared = protection(one) == PAGE_READONLY;
-            VirtualProtect(two as *const _, BLOCK, old, &mut old);
-            shared
-        }
-    }
-
     /// The section of [`two_views`] is closed and its views unmapped; the
     /// guard is told they are gone first.
     fn drop_views(section: usize, views: &[usize], bytes: usize) {
@@ -4492,38 +4455,35 @@ mod tests {
         drop_views(section, &[one, two], SIZE);
     }
 
-    /// A write opens the view it goes through and no other: the others stay
-    /// read-only, are told as written, and take writes of their own.
-    ///
-    /// Where the system gives the views of a page one protection, the write
-    /// opens them together and only the written view is asked about: what is
-    /// told as written is the same either way.
+    /// A write opens the view it goes through and invalidates every alias.
+    /// The guard tracks each view even where Windows opens the shared page.
     #[test]
     fn a_write_opens_the_view_it_goes_through() {
         let (section, one, two) = two_views(BLOCK);
-        let shared = views_share_a_protection(one, two);
         let page = |view: usize| view / PAGE;
+        let tracked = |view: usize| inspect_guards(|g| g.protected.contains(view / BLOCK));
+        let opens_only_written_view = open_one_view();
         for view in [one, two] {
             assert_eq!(guard(view, view + BLOCK), Some(vec![page(view)]));
+            assert!(tracked(view));
         }
-        // SAFETY (all): a view, opened by the handler.
-        unsafe { ((two + 8) as *mut u8).write(1) };
-        assert!(writable(two), "the written view is open: {}", protection(two));
-        assert!(shared || !writable(one), "the other view is read-only: {}", protection(one));
-        unsafe { ((one + 8) as *mut u8).write(1) };
-        assert!(writable(two) && writable(one));
+        // SAFETY (all): these are live writable views once the handler opens them.
+        unsafe { ((two + 8) as *mut u8).write_volatile(1) };
+        assert!(writable(two));
+        assert!(!tracked(two));
+        assert_eq!(tracked(one), opens_only_written_view);
+        unsafe { ((one + 8) as *mut u8).write_volatile(2) };
+        assert_eq!(unsafe { ((two + 8) as *const u8).read_volatile() }, 2);
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
-        // Written at the view that was left as it was, after the other.
-        unsafe { ((two + 8) as *mut u8).write(1) };
-        assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "not clean, though never opened");
-        assert!(!writable(two) && !writable(one));
+        unsafe { ((two + 8) as *mut u8).write_volatile(3) };
+        assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+        assert!(tracked(one) && tracked(two));
         assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
-        // Of a page that was told at one view, a kernel write to the other
-        // finds it open.
-        unsafe { ((two + 8) as *mut u8).write(1) };
-        assert!(shared || !writable(one), "read-only until written: {}", protection(one));
+        // A kernel write opens its destination even when no user write fault runs.
+        unsafe { ((two + 8) as *mut u8).write_volatile(4) };
+        assert_eq!(tracked(one), opens_only_written_view);
         writing(one, 8);
         assert!(writable(one));
         drop_views(section, &[one, two], BLOCK);
@@ -4894,15 +4854,14 @@ mod mapping_tests {
     use std::time::Duration;
 
     #[test]
-    fn a_waiting_upload_is_notified_after_the_remap_unlocks() {
+    fn the_completed_mapping_epoch_is_visible_to_upload_readers() {
         let change = title_memory_remapping();
         let epoch = super::mapping_epoch();
         let (send, receive) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(move || {
-                let changed = super::wait_for_mapping(epoch, Duration::from_secs(2));
                 let _readable = title_memory_reading();
-                send.send(changed).unwrap();
+                send.send(super::mapping_epoch() > epoch).unwrap();
             });
             assert!(receive.recv_timeout(Duration::from_millis(10)).is_err());
             drop(change);
